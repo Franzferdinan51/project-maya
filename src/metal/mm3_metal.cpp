@@ -166,17 +166,19 @@ struct Builder {
         return scores;
     }
 
-    // The kept-block masks, built in-graph from graph 1's scores - select_masks' semantics exactly,
-    // with no host round-trip: pool the scores to block maxima (the pool skips out-of-range reads,
-    // which is the causal -inf padding of a block's future tokens), suppress the blocks past the
-    // query's own, boost the local blocks above every real score, take the top-k blocks per
-    // (index head, query), and expand the kept set back to a token mask with the causal term folded
-    // in (0 for a kept causal token, a large negative otherwise - the softmax's exp underflows to
-    // the same exact 0 the host's -inf gives).  Needs ix_local >= 1 like the model ships: the query's
-    // own block is then force-kept, so its pooled score (which includes that block's future tokens)
-    // is never compared - for every other block the pooled max is over causal tokens only, exactly
-    // the host's.  Returns one [Tk, T] F32 mask per index head.
-    std::vector<ggml_tensor*> select(ggml_tensor* scores) {
+    // The front half of select(): pool the scores to block maxima (the pool skips out-of-range
+    // reads, which is the causal -inf padding of a block's future tokens), suppress the blocks
+    // past the query's own, boost the local blocks above every real score, and take the top-k
+    // blocks per (index head, query).  Shared by the dense mask path (select) and the sparse
+    // gather path (attend_sparse), so both consume the identical kept set.
+    struct SelTop {
+        ggml_tensor* top;      // [k, H, T] I32 kept block ids, best first
+        ggml_tensor* bidx_h;   // [nblk, H, T] F32 block ids (the mask path's equality base)
+        ggml_tensor* one;      // scalar 1 input (the mask path's one_minus)
+        int k;
+        int64_t nblk;
+    };
+    SelTop select_top(ggml_tensor* scores) {
         const int64_t Tk = p0 + T;
         const int H = g.ix_heads;
         const int64_t blk = g.ix_blk;
@@ -217,6 +219,25 @@ struct Builder {
         ggml_tensor* eff = ggml_add(ctx, ggml_add(ctx, bs, ggml_scale(ctx, one_minus(le1), -1e38f)),
                                     ggml_scale(ctx, lb, 1e38f));                       // [nblk, H, T]
         ggml_tensor* top = ggml_argsort_top_k(ctx, eff, k);                            // [k, H, T] I32
+        return {top, bidx_h, one, k, nblk};
+    }
+
+    // The kept-block masks, built in-graph from graph 1's scores - select_masks' semantics exactly,
+    // with no host round-trip: take select_top's kept set, expand it back to a token mask with the
+    // causal term folded in (0 for a kept causal token, a large negative otherwise - the softmax's
+    // exp underflows to the same exact 0 the host's -inf gives).  Needs ix_local >= 1 like the model
+    // ships: the query's own block is then force-kept, so its pooled score (which includes that
+    // block's future tokens) is never compared - for every other block the pooled max is over
+    // causal tokens only, exactly the host's.  Returns one [Tk, T] F32 mask per index head.
+    std::vector<ggml_tensor*> select(ggml_tensor* scores) {
+        const int64_t Tk = p0 + T;
+        const int H = g.ix_heads;
+        const SelTop st = select_top(scores);
+        ggml_tensor* top = st.top;
+        ggml_tensor* bidx_h = st.bidx_h;
+        const int k = st.k;
+        const int64_t nblk = st.nblk;
+        auto one_minus = [&](ggml_tensor* x) { return ggml_add(ctx, ggml_scale(ctx, x, -1.0f), st.one); };
         // the kept set as a 0/1 block mask: the picks are distinct, so the per-pick indicators sum to 0/1
         ggml_tensor* kbm = nullptr;
         for (int j = 0; j < k; ++j) {
@@ -243,6 +264,80 @@ struct Builder {
         }
         expand(masks.back());
         return masks;
+    }
+
+    // The sparse consumer for select_top's kept set: per KV head, gather the kept blocks' K/V rows
+    // straight from the cache and attend over those ~k*blk rows only, instead of graph 2's dense
+    // pass over all Tk positions with the kept set folded into a mask.  The kept set is identical,
+    // so the math is identical up to the softmax's reduction order over the same elements; the
+    // causal term is a compact [k*blk, T] mask built from the gathered positions themselves (a
+    // gathered position past the query's own position - its own block's future tokens, or a tail
+    // block clamped into range - takes the same -1e38 the dense mask gives it).  Returns the
+    // attention output as [n_head * head_dim, T], exactly graph 2's att.
+    ggml_tensor* attend_sparse(int il, ggml_tensor* top) {
+        const Mm3LayerState& s = m.ls[(size_t) il];
+        const int64_t Tk = p0 + T;
+        const int64_t blk = g.ix_blk;
+        const int G = g.n_head / g.n_kv;
+        const int k = (int) top->ne[0];
+        const int64_t kept = (int64_t) k * blk;
+        const float scale = 1.0f / std::sqrt((float) g.head_dim);
+        ggml_tensor* q = cols3(m.c_q);
+        // token offsets within a block [blk, 1, 1] and the query positions [1, T]
+        ggml_tensor* offs = ggml_reshape_3d(ctx, ggml_arange(ctx, 0.0f, (float) blk, 1.0f), blk, 1, 1);
+        ggml_tensor* posq = ggml_reshape_2d(ctx, ggml_arange(ctx, (float) p0, (float) (p0 + T), 1.0f), 1, T);
+        std::vector<ggml_tensor*> groups;
+        for (int h = 0; h < g.n_kv; ++h) {
+            // this head's kept blocks as F32 token positions [blk, k, T] (unclamped: the mask
+            // below is built from these, so out-of-range positions mask themselves out)
+            ggml_tensor* th = ggml_view_3d(ctx, top, k, 1, T, top->nb[1], top->nb[2],
+                                           (size_t) h * top->nb[1]);
+            ggml_tensor* base = ggml_scale(ctx, ggml_cast(ctx, th, GGML_TYPE_F32), (float) blk);
+            ggml_tensor* base_r = ggml_repeat(ctx, ggml_view_3d(ctx, base, 1, k, T, base->nb[0], base->nb[2], 0),
+                                              ggml_new_tensor_3d(ctx, GGML_TYPE_F32, blk, k, T));
+            ggml_tensor* offs_r = ggml_repeat(ctx, offs, ggml_new_tensor_3d(ctx, GGML_TYPE_F32, blk, k, T));
+            ggml_tensor* pf = ggml_add(ctx, base_r, offs_r);                            // [blk, k, T]
+            ggml_tensor* p2f = ggml_view_2d(ctx, pf, kept, T, pf->nb[2], 0);           // [kept, T]
+            ggml_tensor* p2i = ggml_cast(ctx, ggml_clamp(ctx, p2f, 0.0f, (float) (Tk - 1)), GGML_TYPE_I32);
+            // the compact causal mask [kept, 1, T]: 1e38-negative where the gathered position is
+            // past the query's own position
+            ggml_tensor* pos_r = ggml_repeat(ctx, posq, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, kept, T));
+            ggml_tensor* fut = ggml_clamp(ctx, ggml_sub(ctx, p2f, pos_r), 0.0f, 1.0f);
+            ggml_tensor* cmask = ggml_view_3d(ctx, ggml_scale(ctx, fut, -1e38f), kept, 1, T,
+                                              (size_t) kept * 4, (size_t) kept * 4, 0);
+            // the head's cache slice as a [head_dim, Tk, 1] source: get_rows wants its index
+            // tensor's ne[1] to equal the source's ne[2], so the chunk's indices go in flat
+            // (p2i's chunk columns are one contiguous run) and the result is viewed back as 3D
+            ggml_tensor* kv = ggml_view_3d(ctx, s.kc, g.head_dim, Tk, 1, s.kc->nb[2], s.kc->nb[2],
+                                           (size_t) h * s.kc->nb[1]);
+            ggml_tensor* vv = ggml_view_3d(ctx, s.vc, g.head_dim, Tk, 1, s.vc->nb[2], s.vc->nb[2],
+                                           (size_t) h * s.vc->nb[1]);
+            std::vector<ggml_tensor*> chunks;
+            for (int c0 = 0; c0 < T; c0 += m.o.attn_chunk) {
+                const int tc = std::min(m.o.attn_chunk, T - c0);
+                ggml_tensor* pc = ggml_view_1d(ctx, p2i, kept * tc, (size_t) c0 * p2i->nb[1]);
+                ggml_tensor* kg2 = ggml_cast(ctx, ggml_get_rows(ctx, kv, pc), GGML_TYPE_F32);
+                ggml_tensor* vg2 = ggml_cast(ctx, ggml_get_rows(ctx, vv, pc), GGML_TYPE_F32);
+                ggml_tensor* kg = ggml_view_3d(ctx, kg2, g.head_dim, kept, tc, kg2->nb[1],
+                                               kg2->nb[1] * (size_t) kept, 0);   // [head_dim, kept, tc]
+                ggml_tensor* vg = ggml_view_3d(ctx, vg2, g.head_dim, kept, tc, vg2->nb[1],
+                                               vg2->nb[1] * (size_t) kept, 0);
+                ggml_tensor* qc = ggml_view_3d(ctx, q, g.head_dim, G, tc, q->nb[1], q->nb[2],
+                                               (size_t) h * G * q->nb[1] + (size_t) c0 * q->nb[2]);
+                ggml_tensor* mk = ggml_view_3d(ctx, cmask, kept, 1, tc, cmask->nb[1], cmask->nb[1],
+                                               (size_t) c0 * cmask->nb[1]);
+                ggml_tensor* sc = ggml_mul_mat(ctx, kg, qc);                           // [kept, G, tc]
+                sc = ggml_soft_max(ctx, ggml_add(ctx, ggml_scale(ctx, sc, scale), mk));
+                ggml_tensor* vt = ggml_cont(ctx, ggml_permute(ctx, vg, 1, 0, 2, 3));   // [kept, head_dim, tc]
+                chunks.push_back(ggml_mul_mat(ctx, vt, sc));                           // [head_dim, G, tc]
+            }
+            ggml_tensor* o = chunks[0];
+            for (size_t i = 1; i < chunks.size(); ++i) o = ggml_concat(ctx, o, chunks[i], 2);
+            groups.push_back(o);
+        }
+        ggml_tensor* att = groups[0];
+        for (size_t i = 1; i < groups.size(); ++i) att = ggml_concat(ctx, att, groups[i], 1);
+        return ggml_cont(ctx, ggml_reshape_2d(ctx, att, (int64_t) g.n_head * g.head_dim, T));
     }
 
     // graph 2 of layer il: the sparse attention over the host's masks, the MLP, the residual writes;
@@ -281,6 +376,21 @@ struct Builder {
         ggml_tensor* att = groups[0];
         for (size_t i = 1; i < groups.size(); ++i) att = ggml_concat(ctx, att, groups[i], 1);
         att = ggml_cont(ctx, ggml_reshape_2d(ctx, att, (int64_t) g.n_head * g.head_dim, T));
+        return graph2_tail(il, att, last, logits_out, h_in);
+    }
+
+    // graph 2 with the sparse consumer: attend_sparse over select_top's kept blocks, then the
+    // shared tail.  Selected per slice by sparse_slice (see run_slice).
+    ggml_tensor* graph2_sparse(int il, ggml_tensor* top, bool last, ggml_tensor** logits_out,
+                               ggml_tensor* h_in = nullptr) {
+        return graph2_tail(il, attend_sparse(il, top), last, logits_out, h_in);
+    }
+
+    // everything in graph 2 after the attention output: the output projection, the MLP (dense
+    // lead or routed + shared experts), the residual writes, and the head when last
+    ggml_tensor* graph2_tail(int il, ggml_tensor* att, bool last, ggml_tensor** logits_out,
+                             ggml_tensor* h_in) {
+        const Mm3LayerState& s = m.ls[(size_t) il];
         ggml_tensor* base = h_in ? h_in : cols(m.c_h);
         ggml_tensor* h = ggml_add(ctx, base, mm(m.wl(il, "attn_output.weight"), att));
 
@@ -417,6 +527,19 @@ static bool gpu_select_ok(const Mm3Geometry& g) {
            g.ix_local <= g.ix_topk;
 }
 
+// Whether this slice takes the sparse consumer (attend_sparse) instead of the dense mask path.
+// Measured on the M5 Max with the production pack (2026-11-28, A/B in docs/MM3-SPARSE-ATTN.md):
+// at prefill slices (T = 512) the graph-op gather materialises each query's own kept K/V and
+// loses badly to the dense GEMM path (53-89 tok/s vs 75-293), but at decode slices (T = 1) the
+// gather is tiny and the dense path's per-token full-cache copies dominate - at 10.6K context
+// sparse decodes at 12.3 tok/s against dense's 2.5, and at short context the two are level
+// (~17 vs ~16).  So: sparse for decode-sized slices (T <= 8 also covers a DSpark verify window),
+// dense for everything bigger.  Default on; MAYA_MM3_NO_SPARSE forces the dense path everywhere.
+static bool sparse_slice(int T) {
+    if (std::getenv("MAYA_MM3_NO_SPARSE")) return false;
+    return T <= 8;
+}
+
 bool Mm3Metal::Impl::run_slice(const int32_t* tok, int T, std::vector<float>& logits, std::string& err,
                                int logits_rows, std::vector<float>* rows_out) {
     const size_t mem = ggml_tensor_overhead() * kGraphNodes + ggml_graph_overhead_custom(kGraphNodes, false);
@@ -424,6 +547,9 @@ bool Mm3Metal::Impl::run_slice(const int32_t* tok, int T, std::vector<float>& lo
     const int64_t Tk = pos + T;
     std::vector<int32_t> ids(tok, tok + T);
     const bool gpu_sel = gpu_select_ok(g);
+    // the sparse consumer (attend_sparse) for the fused path: same kept set, gathered instead of
+    // densified - gated per slice by sparse_slice (decode-sized slices only, see its note)
+    const bool sparse = gpu_sel && sparse_slice(T);
     // the scores readback is the host path's alone (select_masks' input, in the two-graph branch
     // below); the fused path never touches it, and on a long prompt it is pure waste - at the
     // 65,536-token cap with a 512-token slice it zero-fills ~512 MB on every slice
@@ -487,12 +613,18 @@ bool Mm3Metal::Impl::run_slice(const int32_t* tok, int T, std::vector<float>& lo
             if (il == 0)
                 idt = fuse_b->input(GGML_TYPE_I32, T, 1, ids.data(), ids.size() * 4);
             ggml_tensor* sc = fuse_b->graph1(il, idt, fuse_h);
-            std::vector<ggml_tensor*> mt = fuse_b->select(sc);
             ggml_tensor* tap_t = nullptr;
             const int tj = tap_j(il);
             fuse_b->stream_out = tj >= 0 ? &tap_t : nullptr;
             if (last) fuse_b->logits_rows = logits_rows;
-            ggml_tensor* h2 = fuse_b->graph2(il, mt, last, &logits_t, fuse_h);
+            ggml_tensor* h2;
+            if (sparse) {
+                Builder::SelTop st = fuse_b->select_top(sc);
+                h2 = fuse_b->graph2_sparse(il, st.top, last, &logits_t, fuse_h);
+            } else {
+                std::vector<ggml_tensor*> mt = fuse_b->select(sc);
+                h2 = fuse_b->graph2(il, mt, last, &logits_t, fuse_h);
+            }
             fuse_h = h2;
             const bool barrier = !fuse || last || tj >= 0 || ggml_graph_n_nodes(fuse_b->gf) > 16000;
             if (barrier) {
