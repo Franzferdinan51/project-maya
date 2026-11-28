@@ -86,3 +86,30 @@ walks each query's kept blocks and accumulates attention online,
 flash-style, without materialising the gather), which is the
 maya-minimax-kernel repo's next piece, ahead of the Strata transplant
 (Strata's mm3 will inherit whichever consumer wins).
+
+## Addendum (same day): the fused kernel — ggml_sparse_msa
+
+The graph-op gather above was the proof of correctness; the fused Metal kernel is the
+shipping consumer. `third_party/ggml/metal-sparse-msa.patch` adds a ggml op in the same
+shape as the GLM engine's `ggml_sparse_mla`: a threadgroup per (token, KV head), a
+simdgroup per query head of the group, the selected blocks walked in-kernel with their
+rows staged 16 at a time in threadgroup memory (K for the scores, then V for the same
+rows) and shared by all 16 heads of the group, online softmax, causality applied
+in-kernel from the slice's first position. Nothing is gathered, no mask is built, the
+caches are read in place (BF16/F16/F32).
+
+Fixture parity: prompt logits rel L2 4.308e-05 (dense 4.264e-05), greedy continuation
+exact. Live A/B against the same prompts as the table above:
+
+| regime | dense | graph-op sparse | fused kernel |
+| --- | --- | --- | --- |
+| prefill 1,743 tok | 293 tok/s | 89 | **336** |
+| prefill 6,380 tok | 199 | 60 | **281** |
+| prefill 12,562 tok | 132 | 56 | **253** |
+| prefill 24,927 tok | 75 | 53 | **216** |
+| decode at 10.6K ctx | 2.5 tok/s | 12.3 | **17.0** |
+
+The fused kernel wins every regime, so it is the default consumer for all slices.
+`MAYA_MM3_NO_FUSED` restores the hybrid gate above; `MAYA_MM3_FUSED_ATTN` = 0 /
+"prefill" / "decode" scopes it for A/B runs. All 8 metal_mm3 ctests pass, and the
+build was verified from a clean ggml copy (the patch chain reproduces the op).

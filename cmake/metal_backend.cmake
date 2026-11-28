@@ -47,7 +47,9 @@ endif()
 # ggml is built from a copy in the build tree with third_party/ggml/metal-sparse-mla.patch applied (ggml_sparse_mla:
 # the DSA layers' sparse attention as one Metal kernel; the checkout stays untouched) and, on top of it,
 # third_party/ggml/metal-tensor-fa.patch (the tensor-core flash-attention kernels: upstream llama.cpp PR #29570 +
-# #30491 ported to the pinned ggml), and third_party/ggml/metal-allocator-free-blocks.patch
+# #30491 ported to the pinned ggml), third_party/ggml/metal-sparse-msa.patch (ggml_sparse_msa: the MiniMax
+# layers' block-sparse GQA attention as one Metal kernel; fails closed - the mm3 engine's default consumer
+# is built on it), and third_party/ggml/metal-allocator-free-blocks.patch
 # (upstream v1.1.50: raises the ggml allocator free-block cap so long Metal prefill no longer aborts
 # at ~92K input tokens; applied last, fails closed).  The copy is redone when the checkout, its ggml.h
 # or any patch changes.
@@ -58,12 +60,14 @@ set(_maya_gg ${_maya_llamacpp_dir}/ggml)
 set(_maya_mla_patch ${CMAKE_CURRENT_SOURCE_DIR}/third_party/ggml/metal-sparse-mla.patch)
 set(_maya_fa_patch ${CMAKE_CURRENT_SOURCE_DIR}/third_party/ggml/metal-tensor-fa.patch)
 set(_maya_alloc_patch ${CMAKE_CURRENT_SOURCE_DIR}/third_party/ggml/metal-allocator-free-blocks.patch)
+set(_maya_msa_patch ${CMAKE_CURRENT_SOURCE_DIR}/third_party/ggml/metal-sparse-msa.patch)
 set(_maya_mla_copy ${CMAKE_BINARY_DIR}/maya-ggml)
 file(SHA256 ${_maya_mla_patch} _maya_mla_patch_sha)
 file(SHA256 ${_maya_fa_patch} _maya_fa_patch_sha)
 file(SHA256 ${_maya_alloc_patch} _maya_alloc_patch_sha)
+file(SHA256 ${_maya_msa_patch} _maya_msa_patch_sha)
 file(SHA256 ${_maya_gg}/include/ggml.h _maya_mla_src_sha)
-set(_maya_mla_stamp "${_maya_gg}|${_maya_mla_src_sha}|${_maya_mla_patch_sha}|${_maya_fa_patch_sha}|${_maya_alloc_patch_sha}")
+set(_maya_mla_stamp "${_maya_gg}|${_maya_mla_src_sha}|${_maya_mla_patch_sha}|${_maya_fa_patch_sha}|${_maya_alloc_patch_sha}|${_maya_msa_patch_sha}")
 set(_maya_mla_done "")
 if(EXISTS ${_maya_mla_copy}/.maya-stamp)
   file(READ ${_maya_mla_copy}/.maya-stamp _maya_mla_done)
@@ -92,6 +96,14 @@ if(NOT _maya_mla_done STREQUAL _maya_mla_stamp)
                         "the sparse-mla patch in ${_maya_mla_copy} - ggml is built without the tensor flash-attention "
                         "kernels:\n${_maya_fa_err}")
       endif()
+      execute_process(COMMAND ${CMAKE_COMMAND} -E env GIT_CEILING_DIRECTORIES=${CMAKE_BINARY_DIR}
+                              ${GIT_EXECUTABLE} apply --ignore-whitespace ${_maya_msa_patch}
+                      WORKING_DIRECTORY ${_maya_mla_copy} RESULT_VARIABLE _maya_msa_rc
+                      ERROR_VARIABLE _maya_msa_err)
+      if(NOT _maya_msa_rc EQUAL 0)
+        message(FATAL_ERROR "third_party/ggml/metal-sparse-msa.patch (made for the pinned ggml) does not apply on top of "
+                            "the sparse-mla patch in ${_maya_mla_copy}:\n${_maya_msa_err}")
+      endif()
       # The pinned ggml allocator's 256 free ranges can fragment during long
       # Metal prefill and abort at ~92K input tokens. Patch ONLY the copied ggml
       # tree, never the vendored llama.cpp checkout. Fail closed on patch drift.
@@ -111,7 +123,7 @@ if(NOT _maya_mla_done STREQUAL _maya_mla_stamp)
     endif()
   endif()
 endif()
-set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${_maya_mla_patch} ${_maya_fa_patch} ${_maya_alloc_patch} ${_maya_gg}/include/ggml.h)
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${_maya_mla_patch} ${_maya_fa_patch} ${_maya_alloc_patch} ${_maya_msa_patch} ${_maya_gg}/include/ggml.h)
 if(_maya_mla)
   add_subdirectory(${_maya_mla_copy} ${CMAKE_BINARY_DIR}/ggml EXCLUDE_FROM_ALL)
 else()
@@ -129,6 +141,9 @@ target_compile_definitions(maya_metal PUBLIC MAYA_VERSION="${_maya_version}")
 target_link_libraries(maya_metal PUBLIC ggml ggml-base ggml-cpu ggml-metal)
 if(_maya_mla)
   target_compile_definitions(maya_metal PRIVATE MAYA_METAL_SPARSE_MLA=1)
+endif()
+if(_maya_mla)
+  target_compile_definitions(maya_metal PRIVATE MAYA_METAL_SPARSE_MSA=1)
 endif()
 
 add_executable(maya-metal src/metal/main.cpp src/metal/serve.cpp)
