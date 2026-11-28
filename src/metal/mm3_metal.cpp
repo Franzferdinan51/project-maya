@@ -379,6 +379,29 @@ struct Builder {
         return graph2_tail(il, att, last, logits_out, h_in);
     }
 
+    // the fused consumer (ggml_sparse_msa): the kernel walks select_top's kept blocks itself,
+    // staging each block's rows once for the whole head group - nothing is gathered and no mask
+    // is built.  Metal only; MAYA_MM3_FUSED_ATTN selects it per slice (see run_slice).
+    ggml_tensor* attend_fused(int il, ggml_tensor* top) {
+#ifdef MAYA_METAL_SPARSE_MSA
+        const Mm3LayerState& s = m.ls[(size_t) il];
+        const float scale = 1.0f / std::sqrt((float) g.head_dim);
+        ggml_tensor* o = ggml_sparse_msa(ctx, cols3(m.c_q), s.kc, s.vc, top, scale, (int) p0,
+                                         (int) g.ix_blk);
+        return ggml_cont(ctx, ggml_reshape_2d(ctx, o, (int64_t) g.n_head * g.head_dim, T));
+#else
+        (void) il;
+        (void) top;
+        return nullptr;   // never called: fused_attn_mode() is 0 without the ggml patch
+#endif
+    }
+
+    // graph 2 with the fused consumer, then the shared tail
+    ggml_tensor* graph2_fused(int il, ggml_tensor* top, bool last, ggml_tensor** logits_out,
+                              ggml_tensor* h_in = nullptr) {
+        return graph2_tail(il, attend_fused(il, top), last, logits_out, h_in);
+    }
+
     // graph 2 with the sparse consumer: attend_sparse over select_top's kept blocks, then the
     // shared tail.  Selected per slice by sparse_slice (see run_slice).
     ggml_tensor* graph2_sparse(int il, ggml_tensor* top, bool last, ggml_tensor** logits_out,
@@ -540,6 +563,26 @@ static bool sparse_slice(int T) {
     return T <= 8;
 }
 
+// The fused kernel is the default consumer: it beat dense and the graph-op gather at every
+// measured point (2026-11-28: prefill 216 vs 75 tok/s at 25K context, decode 17.0 vs 12.3 vs
+// 2.5 at 10.6K).  MAYA_MM3_NO_FUSED restores the hybrid gate (graph-op sparse for decode
+// slices, dense for prefill); MAYA_MM3_FUSED_ATTN = 0 / "prefill" / "decode" scopes it for
+// A/B runs.  Compiled out entirely without the ggml patch.
+static int fused_attn_mode() {
+#ifdef MAYA_METAL_SPARSE_MSA
+    if (std::getenv("MAYA_MM3_NO_FUSED")) return 0;
+    const char* v = std::getenv("MAYA_MM3_FUSED_ATTN");
+    if (!v || !*v) return 1;
+    if (*v == '0') return 0;
+    const std::string sv(v);
+    if (sv == "prefill") return 2;
+    if (sv == "decode") return 3;
+    return 1;
+#else
+    return 0;
+#endif
+}
+
 bool Mm3Metal::Impl::run_slice(const int32_t* tok, int T, std::vector<float>& logits, std::string& err,
                                int logits_rows, std::vector<float>* rows_out) {
     const size_t mem = ggml_tensor_overhead() * kGraphNodes + ggml_graph_overhead_custom(kGraphNodes, false);
@@ -550,6 +593,10 @@ bool Mm3Metal::Impl::run_slice(const int32_t* tok, int T, std::vector<float>& lo
     // the sparse consumer (attend_sparse) for the fused path: same kept set, gathered instead of
     // densified - gated per slice by sparse_slice (decode-sized slices only, see its note)
     const bool sparse = gpu_sel && sparse_slice(T);
+    const int fmode = fused_attn_mode();
+    const bool fused = gpu_sel && o.use_gpu && fmode != 0 &&
+                       (fmode == 1 || (fmode == 2 && !sparse_slice(T)) ||
+                        (fmode == 3 && sparse_slice(T)));
     // the scores readback is the host path's alone (select_masks' input, in the two-graph branch
     // below); the fused path never touches it, and on a long prompt it is pure waste - at the
     // 65,536-token cap with a 512-token slice it zero-fills ~512 MB on every slice
@@ -618,7 +665,10 @@ bool Mm3Metal::Impl::run_slice(const int32_t* tok, int T, std::vector<float>& lo
             fuse_b->stream_out = tj >= 0 ? &tap_t : nullptr;
             if (last) fuse_b->logits_rows = logits_rows;
             ggml_tensor* h2;
-            if (sparse) {
+            if (fused) {
+                Builder::SelTop st = fuse_b->select_top(sc);
+                h2 = fuse_b->graph2_fused(il, st.top, last, &logits_t, fuse_h);
+            } else if (sparse) {
                 Builder::SelTop st = fuse_b->select_top(sc);
                 h2 = fuse_b->graph2_sparse(il, st.top, last, &logits_t, fuse_h);
             } else {
