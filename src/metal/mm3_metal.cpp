@@ -121,7 +121,7 @@ struct Builder {
     }
 
     // graph 1 of layer il: the projections, the cache writes, the indexer scores
-    ggml_tensor* graph1(int il, ggml_tensor* ids) {
+    ggml_tensor* graph1(int il, ggml_tensor* ids, ggml_tensor* h_in = nullptr) {
         const Mm3LayerState& s = m.ls[(size_t) il];
         ggml_tensor* pos = pos_input();
         pos_i = pos;
@@ -131,6 +131,8 @@ struct Builder {
             if (e->type != GGML_TYPE_F32) e = ggml_cast(ctx, e, GGML_TYPE_F32);
             expand(ggml_cpy(ctx, e, cols(m.c_h)));
             x = cols(m.c_h);
+        } else if (h_in) {
+            x = h_in;   // the previous layer's output, same graph: an edge, not a drained c_h
         } else {
             x = cols(m.c_h);
         }
@@ -245,7 +247,8 @@ struct Builder {
 
     // graph 2 of layer il: the sparse attention over the host's masks, the MLP, the residual writes;
     // the head too when last (its logits are the graph's output then)
-    ggml_tensor* graph2(int il, const std::vector<ggml_tensor*>& masks, bool last, ggml_tensor** logits_out) {
+    ggml_tensor* graph2(int il, const std::vector<ggml_tensor*>& masks, bool last, ggml_tensor** logits_out,
+                        ggml_tensor* h_in = nullptr) {
         const Mm3LayerState& s = m.ls[(size_t) il];
         const int64_t Tk = p0 + T;
         const int G = g.n_head / g.n_kv;
@@ -278,7 +281,8 @@ struct Builder {
         ggml_tensor* att = groups[0];
         for (size_t i = 1; i < groups.size(); ++i) att = ggml_concat(ctx, att, groups[i], 1);
         att = ggml_cont(ctx, ggml_reshape_2d(ctx, att, (int64_t) g.n_head * g.head_dim, T));
-        ggml_tensor* h = ggml_add(ctx, cols(m.c_h), mm(m.wl(il, "attn_output.weight"), att));
+        ggml_tensor* base = h_in ? h_in : cols(m.c_h);
+        ggml_tensor* h = ggml_add(ctx, base, mm(m.wl(il, "attn_output.weight"), att));
 
         ggml_tensor* xn = rms(h, m.wl(il, "ffn_norm.weight"));
         ggml_tensor* f;
@@ -326,7 +330,7 @@ struct Builder {
             expand(logits);
             *logits_out = logits;
         }
-        return nullptr;
+        return h2;
     }
 };
 
@@ -461,33 +465,48 @@ bool Mm3Metal::Impl::run_slice(const int32_t* tok, int T, std::vector<float>& lo
                     dst[(size_t) t * g.n_embd + d] = h2[(size_t) d + (size_t) t * g.n_embd];
         }
     };
+    ggml_context* fuse_ctx = nullptr;
+    Builder* fuse_b = nullptr;
+    ggml_tensor* fuse_h = nullptr;
     for (int il = 0; il < g.n_layer; ++il) {
         const bool last = il == g.n_layer - 1;
         ggml_tensor* logits_t = nullptr;
         if (gpu_sel) {
-            // one fused graph per layer: graph 1, the in-graph mask build, graph 2 - the scores and
-            // the masks never leave the GPU, so the layer costs one pipeline drain instead of two
-            ggml_init_params ip{mem, arena.data(), true};
-            ggml_context* ctx = ggml_init(ip);
-            Builder b{*this, g, ctx, ggml_new_graph_custom(ctx, kGraphNodes, false), T, pos, {}};
-            std::vector<std::pair<ggml_tensor*, std::vector<uint8_t>>> up;
+            // Several layers per commit. The per-layer graph was already fused (graph 1 + select +
+            // graph 2); the remaining cost is the drain between layers. The next layer takes the
+            // previous layer's h2 directly, so the write to c_h does not have to land first. Commit
+            // at a draft tap (the host reads it), at the last layer, when the graph is half full,
+            // or always when MAYA_MM3_NO_FUSE is set.
+            const bool fuse = std::getenv("MAYA_MM3_NO_FUSE") == nullptr;
+            if (!fuse_ctx) {
+                ggml_init_params ip{mem, arena.data(), true};
+                fuse_ctx = ggml_init(ip);
+                fuse_b = new Builder(*this, g, fuse_ctx, ggml_new_graph_custom(fuse_ctx, kGraphNodes, false), T, pos, {});
+            }
             ggml_tensor* idt = nullptr;
             if (il == 0)
-                idt = b.input(GGML_TYPE_I32, T, 1, ids.data(), ids.size() * 4);
-            ggml_tensor* sc = b.graph1(il, idt);
-            std::vector<ggml_tensor*> mt = b.select(sc);
+                idt = fuse_b->input(GGML_TYPE_I32, T, 1, ids.data(), ids.size() * 4);
+            ggml_tensor* sc = fuse_b->graph1(il, idt, fuse_h);
+            std::vector<ggml_tensor*> mt = fuse_b->select(sc);
             ggml_tensor* tap_t = nullptr;
             const int tj = tap_j(il);
-            b.stream_out = tj >= 0 ? &tap_t : nullptr;
-            if (last) b.logits_rows = logits_rows;
-            b.graph2(il, mt, last, &logits_t);
-            for (Upload& u : b.uploads) up.push_back({u.t, std::move(u.data)});
-            if (!compute(b.gf, up, err)) {
-                ggml_free(ctx);
-                return false;
+            fuse_b->stream_out = tj >= 0 ? &tap_t : nullptr;
+            if (last) fuse_b->logits_rows = logits_rows;
+            ggml_tensor* h2 = fuse_b->graph2(il, mt, last, &logits_t, fuse_h);
+            fuse_h = h2;
+            const bool barrier = !fuse || last || tj >= 0 || ggml_graph_n_nodes(fuse_b->gf) > 16000;
+            if (barrier) {
+                std::vector<std::pair<ggml_tensor*, std::vector<uint8_t>>> up;
+                for (Upload& u : fuse_b->uploads) up.push_back({u.t, std::move(u.data)});
+                const bool ok = compute(fuse_b->gf, up, err);
+                if (ok) finish(logits_t, tap_t, tj, last);
+                delete fuse_b;
+                fuse_b = nullptr;
+                ggml_free(fuse_ctx);
+                fuse_ctx = nullptr;
+                fuse_h = nullptr;
+                if (!ok) return false;
             }
-            finish(logits_t, tap_t, tj, last);
-            ggml_free(ctx);
             continue;
         }
         for (int part = 0; part < 2; ++part) {
