@@ -583,12 +583,26 @@ static int fused_attn_mode() {
 #endif
 }
 
+// Byte budget for one committed fused graph.  The node-count barrier alone is not
+// context-safe: the indexer scores cost Tk * ix_heads * T * 4 bytes per layer, so a
+// graph that fits at 25K context OOMs the Metal backend at 65K (seen 2026-11-28: the
+// backend wedged mid-prefill and every later request failed).  MAYA_MM3_FUSE_MB
+// overrides the budget in MiB (default 3072).
+static int64_t fuse_byte_budget() {
+    const char* v = std::getenv("MAYA_MM3_FUSE_MB");
+    const int64_t mb = v ? std::atoll(v) : 3072;
+    return (mb > 0 ? mb : 3072) << 20;
+}
+
 bool Mm3Metal::Impl::run_slice(const int32_t* tok, int T, std::vector<float>& logits, std::string& err,
                                int logits_rows, std::vector<float>* rows_out) {
     const size_t mem = ggml_tensor_overhead() * kGraphNodes + ggml_graph_overhead_custom(kGraphNodes, false);
     if (arena.size() < mem) arena.resize(mem);
     const int64_t Tk = pos + T;
     std::vector<int32_t> ids(tok, tok + T);
+    // one fused layer's context-scaling transient (the indexer scores, F32) plus a
+    // fixed allowance for the rest of the layer's intermediates
+    const int64_t layer_bytes = Tk * (int64_t) g.ix_heads * T * 4 + (16 << 20);
     const bool gpu_sel = gpu_select_ok(g);
     // the sparse consumer (attend_sparse) for the fused path: same kept set, gathered instead of
     // densified - gated per slice by sparse_slice (decode-sized slices only, see its note)
@@ -641,6 +655,7 @@ bool Mm3Metal::Impl::run_slice(const int32_t* tok, int T, std::vector<float>& lo
     ggml_context* fuse_ctx = nullptr;
     Builder* fuse_b = nullptr;
     ggml_tensor* fuse_h = nullptr;
+    int fuse_layers = 0;   // layers built into the current fused graph
     for (int il = 0; il < g.n_layer; ++il) {
         const bool last = il == g.n_layer - 1;
         ggml_tensor* logits_t = nullptr;
@@ -676,7 +691,9 @@ bool Mm3Metal::Impl::run_slice(const int32_t* tok, int T, std::vector<float>& lo
                 h2 = fuse_b->graph2(il, mt, last, &logits_t, fuse_h);
             }
             fuse_h = h2;
-            const bool barrier = !fuse || last || tj >= 0 || ggml_graph_n_nodes(fuse_b->gf) > 16000;
+            ++fuse_layers;
+            const bool barrier = !fuse || last || tj >= 0 || ggml_graph_n_nodes(fuse_b->gf) > 16000 ||
+                                 (int64_t) fuse_layers * layer_bytes > fuse_byte_budget();
             if (barrier) {
                 std::vector<std::pair<ggml_tensor*, std::vector<uint8_t>>> up;
                 for (Upload& u : fuse_b->uploads) up.push_back({u.t, std::move(u.data)});
@@ -684,6 +701,7 @@ bool Mm3Metal::Impl::run_slice(const int32_t* tok, int T, std::vector<float>& lo
                 if (ok) finish(logits_t, tap_t, tj, last);
                 delete fuse_b;
                 fuse_b = nullptr;
+                fuse_layers = 0;
                 ggml_free(fuse_ctx);
                 fuse_ctx = nullptr;
                 fuse_h = nullptr;
