@@ -403,7 +403,10 @@ bool Mm3Metal::Impl::init_state(std::string& err) {
         const ggml_type kv_type = std::getenv("MAYA_MM3_KV_Q4") ? GGML_TYPE_Q4_0 : GGML_TYPE_BF16;
         s.kc = ggml_new_tensor_3d(sctx, kv_type, g.head_dim, g.n_kv, n_ctx);
         s.vc = ggml_new_tensor_3d(sctx, kv_type, g.head_dim, g.n_kv, n_ctx);
-        s.ikc = ggml_new_tensor_2d(sctx, GGML_TYPE_BF16, g.ix_dim, n_ctx);
+        // MAYA_MM3_IKC_Q4: Q4_0 indexer key cache (~15 KB/token vs ~61 BF16) - the scores are a
+        // ranking signal, tolerant of quant noise; the insert cpy quantizes, mul_mat reads Q4_0.
+        const ggml_type ikc_type = std::getenv("MAYA_MM3_IKC_Q4") ? GGML_TYPE_Q4_0 : GGML_TYPE_BF16;
+        s.ikc = ggml_new_tensor_2d(sctx, ikc_type, g.ix_dim, n_ctx);
     }
     const int64_t U = o.n_ubatch;
     c_h = ggml_new_tensor_2d(sctx, GGML_TYPE_F32, g.n_embd, U);

@@ -161,7 +161,10 @@ struct Builder {
         // the scores of every cached key against the slice's index queries: [Tk, ix_heads, T]
         const int64_t Tk = p0 + T;
         ggml_tensor* ik_all = ggml_view_2d(ctx, s.ikc, g.ix_dim, Tk, s.ikc->nb[1], 0);
-        ggml_tensor* scores = ggml_mul_mat(ctx, ik_all, cols3(m.c_iq));
+        // a quantized ikc (MAYA_MM3_IKC_Q4) has no mul_mat pipeline against BF16 src1 - feed F32
+        ggml_tensor* iq_s = s.ikc->type == GGML_TYPE_Q4_0 ? ggml_cast(ctx, cols3(m.c_iq), GGML_TYPE_F32)
+                                                         : cols3(m.c_iq);
+        ggml_tensor* scores = ggml_mul_mat(ctx, ik_all, iq_s);
         ggml_set_output(scores);
         expand(scores);
         return scores;
