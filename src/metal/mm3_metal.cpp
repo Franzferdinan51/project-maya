@@ -51,6 +51,7 @@ struct Builder {
     int64_t p0;     // position of the slice's first token
     std::vector<Upload> uploads;
     int logits_rows = 1;              // graph2 (last layer): logits for this many rows (a verify window)
+    int routed_il = -1;               // pool mode: this graph ended at layer routed_il's router
     ggml_tensor** stream_out = nullptr;   // graph2: also hand back the layer's output stream (a draft tap)
     ggml_tensor* pos_i = nullptr;         // graph1's position input, kept for select()'s gathers
 
@@ -438,6 +439,17 @@ struct Builder {
             ggml_tensor* sum = ggml_clamp(ctx, ggml_sum_rows(ctx, w2), 6.103515625e-5f, INFINITY);
             wts = ggml_reshape_3d(ctx, ggml_div(ctx, w2, sum), 1, g.n_expert_used, T);
             if (g.routed_scale != 1.0f) wts = ggml_scale(ctx, wts, g.routed_scale);
+            if (m.use_pool) {
+                // the router cut: carries out, the host pages the experts in, and
+                // graph2_experts (a fresh graph) runs them from the slot ids
+                expand(ggml_cpy(ctx, h, cols(m.c_ph)));
+                expand(ggml_cpy(ctx, xn, cols(m.c_px)));
+                expand(ggml_cpy(ctx, sh, cols(m.c_psh)));
+                expand(ggml_cpy(ctx, top, cols(m.c_ptop)));
+                expand(ggml_cpy(ctx, ggml_reshape_2d(ctx, wts, g.n_expert_used, T), cols(m.c_pwts)));
+                routed_il = il;
+                return nullptr;
+            }
             ggml_tensor* x3 = ggml_reshape_3d(ctx, xn, g.n_embd, 1, T);
             ggml_tensor* up = mm_id(m.wl(il, "ffn_up_exps.weight"), x3, top);
             ggml_tensor* gate = mm_id(m.wl(il, "ffn_gate_exps.weight"), x3, top);
@@ -450,6 +462,39 @@ struct Builder {
             f = ggml_add(ctx, routed, sh);
         }
         ggml_tensor* h2 = ggml_add(ctx, h, f);
+        if (stream_out) *stream_out = h2;
+        expand(ggml_cpy(ctx, h2, cols(m.c_h)));
+        if (last) {
+            ggml_tensor* cols_in = logits_rows > 1
+                                       ? ggml_view_2d(ctx, h2, g.n_embd, logits_rows, h2->nb[1],
+                                                      (size_t) (T - logits_rows) * h2->nb[1])
+                                       : ggml_view_2d(ctx, h2, g.n_embd, 1, h2->nb[1],
+                                                      (size_t) (T - 1) * h2->nb[1]);
+            ggml_tensor* logits = mm(m.w("output.weight"), rms(cols_in, m.w("output_norm.weight")));
+            ggml_set_output(logits);
+            expand(logits);
+            *logits_out = logits;
+        }
+        return h2;
+    }
+
+    // the experts half of a pooled MoE layer: the router ran in the previous graph
+    // (graph2_tail's cut), the host paged the selected experts into the pool, and
+    // slots ([k, T] I32, an input) says where each (expert, token) pair sits
+    ggml_tensor* graph2_experts(int il, ggml_tensor* slots, bool last, ggml_tensor** logits_out) {
+        ggml_tensor* xn = cols(m.c_px);
+        ggml_tensor* x3 = ggml_reshape_3d(ctx, xn, g.n_embd, 1, T);
+        ggml_tensor* up = mm_id(m.pool.tensor(il, 1), x3, slots);
+        ggml_tensor* gate = mm_id(m.pool.tensor(il, 0), x3, slots);
+        ggml_tensor* hh = ggml_swiglu_oai(ctx, gate, up, g.swiglu_alpha, g.swiglu_limit);
+        ggml_tensor* wts = ggml_reshape_3d(ctx, cols(m.c_pwts), 1, g.n_expert_used, T);
+        ggml_tensor* down = ggml_mul(ctx, mm_id(m.pool.tensor(il, 2), hh, slots), wts);
+        ggml_tensor* routed = ggml_view_2d(ctx, down, g.n_embd, T, down->nb[2], 0);
+        for (int i = 1; i < g.n_expert_used; ++i)
+            routed = ggml_add(ctx, routed,
+                               ggml_view_2d(ctx, down, g.n_embd, T, down->nb[2], (size_t) i * down->nb[1]));
+        ggml_tensor* f = ggml_add(ctx, routed, cols(m.c_psh));
+        ggml_tensor* h2 = ggml_add(ctx, cols(m.c_ph), f);
         if (stream_out) *stream_out = h2;
         expand(ggml_cpy(ctx, h2, cols(m.c_h)));
         if (last) {
@@ -611,6 +656,10 @@ bool Mm3Metal::Impl::run_slice(const int32_t* tok, int T, std::vector<float>& lo
     // fixed allowance for the rest of the layer's intermediates
     const int64_t layer_bytes = Tk * (int64_t) g.ix_heads * T * 4 + (16 << 20);
     const bool gpu_sel = gpu_select_ok(g);
+    if (use_pool && !gpu_sel) {
+        err = "the expert pool needs the in-graph block selection path";
+        return false;
+    }
     // the sparse consumer (attend_sparse) for the fused path: same kept set, gathered instead of
     // densified - gated per slice by sparse_slice (decode-sized slices only, see its note)
     const bool sparse = gpu_sel && sparse_slice(T);
@@ -697,6 +746,44 @@ bool Mm3Metal::Impl::run_slice(const int32_t* tok, int T, std::vector<float>& lo
             } else {
                 std::vector<ggml_tensor*> mt = fuse_b->select(sc);
                 h2 = fuse_b->graph2(il, mt, last, &logits_t, fuse_h);
+            }
+            if (fuse_b->routed_il >= 0) {
+                // the router cut: commit here, page the layer's experts in, and
+                // continue this segment with the experts graph
+                const int ril = fuse_b->routed_il;
+                std::vector<std::pair<ggml_tensor*, std::vector<uint8_t>>> up0;
+                for (Upload& u : fuse_b->uploads) up0.push_back({u.t, std::move(u.data)});
+                const bool ok0 = compute(fuse_b->gf, up0, err);
+                if (ok0) {
+                    for (auto& pt : pending_taps) finish(nullptr, pt.first, pt.second, false);
+                }
+                pending_taps.clear();
+                delete fuse_b;
+                fuse_b = nullptr;
+                fuse_layers = 0;
+                ggml_free(fuse_ctx);
+                fuse_ctx = nullptr;
+                fuse_h = nullptr;
+                if (!ok0) return false;
+                const int k = g.n_expert_used;
+                std::vector<int32_t> topbuf((size_t) k * o.n_ubatch);
+                ggml_backend_tensor_get(c_ptop, topbuf.data(), 0, topbuf.size() * sizeof(int32_t));
+                std::vector<int32_t> experts((size_t) k * T), slots((size_t) k * T);
+                std::copy(topbuf.begin(), topbuf.begin() + (size_t) k * T, experts.begin());
+                pool.count(ril, experts.data(), experts.size());
+                if (!pool.ensure(ril, experts.data(), experts.size(), slots.data(), err)) return false;
+                ggml_init_params ip2{mem, arena.data(), true};
+                fuse_ctx = ggml_init(ip2);
+                fuse_b = new Builder(*this, g, fuse_ctx, ggml_new_graph_custom(fuse_ctx, kGraphNodes, false), T, pos, {});
+                ggml_tensor* sl = fuse_b->input(GGML_TYPE_I32, k, T, slots.data(), slots.size() * sizeof(int32_t));
+                ggml_tensor* tap2 = nullptr;
+                if (tj >= 0) fuse_b->stream_out = &tap2;
+                if (last) fuse_b->logits_rows = logits_rows;
+                h2 = fuse_b->graph2_experts(ril, sl, last, &logits_t);
+                if (tj >= 0 && tap2) {
+                    ggml_set_output(tap2);
+                    pending_taps.push_back({tap2, tj});
+                }
             }
             fuse_h = h2;
             ++fuse_layers;
