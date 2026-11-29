@@ -4,6 +4,7 @@
 #pragma once
 
 #include "glm_metal_impl.hpp"   // TensorLoc, Weights, free_memory (maya::metal)
+#include "expert_pool.hpp"
 #include "mm3_dspark.hpp"
 #include "mm3_metal.hpp"
 
@@ -42,6 +43,16 @@ struct Mm3Metal::Impl {
 
     Weights wts;   // every tensor resident, the routed experts included
 
+    // the expert pool (MAYA_MM3_POOL_GB > 0): the routed experts page in from the
+    // GGUF instead of loading resident, and the graph cuts at every router
+    ExpertPool pool;
+    bool use_pool = false;
+    ggml_tensor* c_ph = nullptr;    // [n_embd, n_ubatch] F32 the router cut's residual base
+    ggml_tensor* c_px = nullptr;    // [n_embd, n_ubatch] F32 the router cut's normed input
+    ggml_tensor* c_psh = nullptr;   // [n_embd, n_ubatch] F32 the router cut's shared-expert output
+    ggml_tensor* c_ptop = nullptr;  // [n_expert_used, n_ubatch] I32 the router cut's top-k ids
+    ggml_tensor* c_pwts = nullptr;  // [n_expert_used, n_ubatch] F32 the router cut's weights
+
     // state + carries between the two graphs of a layer
     ggml_context* sctx = nullptr;
     ggml_backend_buffer_t sbuf = nullptr;
@@ -64,6 +75,7 @@ struct Mm3Metal::Impl {
     bool read_geometry(std::string& err);
     bool init_backends(std::string& err);
     bool load_weights(std::string& err);
+    bool init_pool(std::string& err);
     bool init_state(std::string& err);
     ggml_tensor* w(const std::string& name) const;      // nullptr if absent
     ggml_tensor* wl(int il, const char* suffix) const;  // blk.<il>.<suffix>

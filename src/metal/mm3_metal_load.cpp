@@ -299,15 +299,59 @@ ggml_tensor* Mm3Metal::Impl::wl(int il, const char* suffix) const {
     return w("blk." + std::to_string(il) + "." + suffix);
 }
 
+static bool pool_env_on() {
+    const char* v = std::getenv("MAYA_MM3_POOL_GB");
+    return v && std::atof(v) > 0.0;
+}
+
+bool Mm3Metal::Impl::init_pool(std::string& err) {
+    std::vector<std::vector<ExpertMatrix>> layers((size_t) g.n_layer);
+    size_t total = 0;
+    for (int l = g.n_dense_lead; l < g.n_layer; ++l) {
+        for (const char* role : {"gate", "up", "down"}) {
+            const std::string name = "blk." + std::to_string(l) + ".ffn_" + role + "_exps.weight";
+            const auto it = loc.find(name);
+            if (it == loc.end()) {
+                err = "the GGUF has no " + name;
+                return false;
+            }
+            const ggml_tensor* t = it->second.meta;
+            if (t->ne[2] != g.n_expert) {
+                err = name + " does not hold " + std::to_string(g.n_expert) + " experts";
+                return false;
+            }
+            layers[(size_t) l].push_back({it->second.fd, it->second.offset, (size_t) t->nb[2], (int) t->type,
+                                          t->ne[0], t->ne[1]});
+            total += ggml_nbytes(t);
+        }
+    }
+    const double gb = std::atof(std::getenv("MAYA_MM3_POOL_GB"));
+    const size_t budget = (size_t) (gb * (double) (1ull << 30));
+    const int min_slots = g.n_expert + g.n_expert_used;   // one slice may touch every expert of a layer
+    if (!pool.init(layers, g.n_expert, min_slots, std::min(budget, total), total, 0, gpu_dev, 4, err))
+        return false;
+    std::fprintf(stderr, "maya-metal mm3: expert pool %.1f GB of %.1f GB experts (%zu slots)\n",
+                 pool.bytes() / 1e9, total / 1e9, pool.slots_total());
+    return true;
+}
+
 bool Mm3Metal::Impl::load_weights(std::string& err) {
     // everything resident: the dense weights, the embedding and every routed expert (the Maya quants are
-    // made to fit a 128 GB Mac whole, so there is no pool and no graph cut at the router)
+    // made to fit a 128 GB Mac whole, so there is no pool and no graph cut at the router).
+    // MAYA_MM3_POOL_GB > 0 instead pages the routed experts through the ExpertPool
+    // (init_pool) and cuts the graph at every router - the headroom mode that lets
+    // long contexts fit beside the caches.
+    use_pool = pool_env_on();
     std::vector<std::pair<std::string, TensorLoc>> all;
     all.reserve(loc.size());
-    for (const auto& [name, l] : loc) all.push_back({name, l});
+    for (const auto& [name, l] : loc) {
+        if (use_pool && name.size() >= 12 && name.compare(name.size() - 12, 12, "_exps.weight") == 0) continue;
+        all.push_back({name, l});
+    }
     std::sort(all.begin(), all.end(), [](const auto& x, const auto& y) { return x.first < y.first; });
     if (!wts.load(all, gpu_dev, 16, err)) return false;
     st.weight_bytes = wts.bytes;
+    if (use_pool && !init_pool(err)) return false;
 
     // every tensor the graphs read must be there: fail at load, not mid-forward
     std::vector<std::string> need = {"token_embd.weight", "output_norm.weight", "output.weight"};
@@ -325,7 +369,8 @@ bool Mm3Metal::Impl::load_weights(std::string& err) {
             for (const char* s : {"ffn_gate_inp.weight", "exp_probs_b.bias", "ffn_gate_shexp.weight",
                                   "ffn_up_shexp.weight", "ffn_down_shexp.weight", "ffn_gate_exps.weight",
                                   "ffn_up_exps.weight", "ffn_down_exps.weight"})
-                need.push_back(b + s);
+                if (!use_pool || std::string(s).find("_exps.weight") == std::string::npos)
+                    need.push_back(b + s);
             for (const char* s : {"ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight"}) {
                 const ggml_tensor* t = w(b + s);
                 if (t && t->ne[2] != g.n_expert) {
@@ -348,7 +393,7 @@ bool Mm3Metal::Impl::load_weights(std::string& err) {
 }
 
 bool Mm3Metal::Impl::init_state(std::string& err) {
-    ggml_init_params ip{ggml_tensor_overhead() * (size_t) (g.n_layer * 3 + 8), nullptr, true};
+    ggml_init_params ip{ggml_tensor_overhead() * (size_t) (g.n_layer * 3 + 8 + (use_pool ? 8 : 0)), nullptr, true};
     sctx = ggml_init(ip);
     ls.assign((size_t) g.n_layer, Mm3LayerState{});
     for (int l = 0; l < g.n_layer; ++l) {
@@ -362,6 +407,13 @@ bool Mm3Metal::Impl::init_state(std::string& err) {
     }
     const int64_t U = o.n_ubatch;
     c_h = ggml_new_tensor_2d(sctx, GGML_TYPE_F32, g.n_embd, U);
+    if (use_pool) {
+        c_ph = ggml_new_tensor_2d(sctx, GGML_TYPE_F32, g.n_embd, U);
+        c_px = ggml_new_tensor_2d(sctx, GGML_TYPE_F32, g.n_embd, U);
+        c_psh = ggml_new_tensor_2d(sctx, GGML_TYPE_F32, g.n_embd, U);
+        c_ptop = ggml_new_tensor_2d(sctx, GGML_TYPE_I32, g.n_expert_used, U);
+        c_pwts = ggml_new_tensor_2d(sctx, GGML_TYPE_F32, g.n_expert_used, U);
+    }
     c_q = ggml_new_tensor_3d(sctx, GGML_TYPE_F32, g.head_dim, g.n_head, U);
     c_iq = ggml_new_tensor_3d(sctx, GGML_TYPE_BF16, g.ix_dim, g.ix_heads, U);
     c_blk = ggml_new_tensor_1d(sctx, GGML_TYPE_F32, n_ctx);
