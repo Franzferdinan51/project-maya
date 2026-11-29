@@ -353,8 +353,11 @@ bool Mm3Metal::Impl::init_state(std::string& err) {
     ls.assign((size_t) g.n_layer, Mm3LayerState{});
     for (int l = 0; l < g.n_layer; ++l) {
         Mm3LayerState& s = ls[(size_t) l];
-        s.kc = ggml_new_tensor_3d(sctx, GGML_TYPE_BF16, g.head_dim, g.n_kv, n_ctx);
-        s.vc = ggml_new_tensor_3d(sctx, GGML_TYPE_BF16, g.head_dim, g.n_kv, n_ctx);
+        // MAYA_MM3_KV_Q4: Q4_0 caches (~35 KB/token vs ~123 BF16) — the long-context unlock;
+        // the insert cpy quantizes, the fused sparse kernel dequantizes as it gathers.
+        const ggml_type kv_type = std::getenv("MAYA_MM3_KV_Q4") ? GGML_TYPE_Q4_0 : GGML_TYPE_BF16;
+        s.kc = ggml_new_tensor_3d(sctx, kv_type, g.head_dim, g.n_kv, n_ctx);
+        s.vc = ggml_new_tensor_3d(sctx, kv_type, g.head_dim, g.n_kv, n_ctx);
         s.ikc = ggml_new_tensor_2d(sctx, GGML_TYPE_BF16, g.ix_dim, n_ctx);
     }
     const int64_t U = o.n_ubatch;
