@@ -122,7 +122,7 @@ struct Builder {
     }
 
     // graph 1 of layer il: the projections, the cache writes, the indexer scores
-    ggml_tensor* graph1(int il, ggml_tensor* ids, ggml_tensor* h_in = nullptr) {
+    ggml_tensor* graph1(int il, ggml_tensor* ids, ggml_tensor* h_in = nullptr, bool want_scores = true) {
         const Mm3LayerState& s = m.ls[(size_t) il];
         ggml_tensor* pos = pos_input();
         pos_i = pos;
@@ -159,6 +159,7 @@ struct Builder {
         expand(ggml_cpy(ctx, ik, ggml_view_2d(ctx, s.ikc, g.ix_dim, T, s.ikc->nb[1], (size_t) p0 * s.ikc->nb[1])));
 
         // the scores of every cached key against the slice's index queries: [Tk, ix_heads, T]
+        if (!want_scores) return nullptr;   // MAYA_MM3_IKC_SHARE: this layer reuses a kept set
         const int64_t Tk = p0 + T;
         ggml_tensor* ik_all = ggml_view_2d(ctx, s.ikc, g.ix_dim, Tk, s.ikc->nb[1], 0);
         // a quantized ikc (MAYA_MM3_IKC_Q4) has no mul_mat pipeline against BF16 src1 - feed F32
@@ -715,6 +716,12 @@ bool Mm3Metal::Impl::run_slice(const int32_t* tok, int T, std::vector<float>& lo
     Builder* fuse_b = nullptr;
     ggml_tensor* fuse_h = nullptr;
     int fuse_layers = 0;   // layers built into the current fused graph
+    // MAYA_MM3_IKC_SHARE=N: layers with il % N != 0 reuse the previous scoring layer's kept
+    // blocks and skip their own indexer scan (IndexShare-style). share_top lives in the
+    // current segment's graph; it is reset wherever the segment is committed or cut.
+    static const int ikc_share = [] { const char* e = std::getenv("MAYA_MM3_IKC_SHARE");
+                                      return e ? std::max(1, std::atoi(e)) : 1; }();
+    ggml_tensor* share_top = nullptr;
     std::vector<std::pair<ggml_tensor*, int>> pending_taps;   // (tap tensor, tap index) awaiting the segment's end
     for (int il = 0; il < g.n_layer; ++il) {
         const bool last = il == g.n_layer - 1;
@@ -734,18 +741,22 @@ bool Mm3Metal::Impl::run_slice(const int32_t* tok, int T, std::vector<float>& lo
             ggml_tensor* idt = nullptr;
             if (il == 0)
                 idt = fuse_b->input(GGML_TYPE_I32, T, 1, ids.data(), ids.size() * 4);
-            ggml_tensor* sc = fuse_b->graph1(il, idt, fuse_h);
+            const bool reuse_top = ikc_share > 1 && share_top != nullptr &&
+                                   (il % ikc_share) != 0 && (fused || sparse);
+            ggml_tensor* sc = fuse_b->graph1(il, idt, fuse_h, !reuse_top);
             ggml_tensor* tap_t = nullptr;
             const int tj = tap_j(il);
             fuse_b->stream_out = tj >= 0 ? &tap_t : nullptr;
             if (last) fuse_b->logits_rows = logits_rows;
             ggml_tensor* h2;
             if (fused) {
-                Builder::SelTop st = fuse_b->select_top(sc);
-                h2 = fuse_b->graph2_fused(il, st.top, last, &logits_t, fuse_h);
+                ggml_tensor* top = reuse_top ? share_top : fuse_b->select_top(sc).top;
+                if (!reuse_top) share_top = top;
+                h2 = fuse_b->graph2_fused(il, top, last, &logits_t, fuse_h);
             } else if (sparse) {
-                Builder::SelTop st = fuse_b->select_top(sc);
-                h2 = fuse_b->graph2_sparse(il, st.top, last, &logits_t, fuse_h);
+                ggml_tensor* top = reuse_top ? share_top : fuse_b->select_top(sc).top;
+                if (!reuse_top) share_top = top;
+                h2 = fuse_b->graph2_sparse(il, top, last, &logits_t, fuse_h);
             } else {
                 std::vector<ggml_tensor*> mt = fuse_b->select(sc);
                 h2 = fuse_b->graph2(il, mt, last, &logits_t, fuse_h);
@@ -767,6 +778,7 @@ bool Mm3Metal::Impl::run_slice(const int32_t* tok, int T, std::vector<float>& lo
                 ggml_free(fuse_ctx);
                 fuse_ctx = nullptr;
                 fuse_h = nullptr;
+                share_top = nullptr;
                 if (!ok0) return false;
                 const int k = g.n_expert_used;
                 std::vector<int32_t> topbuf((size_t) k * o.n_ubatch);
@@ -811,6 +823,7 @@ bool Mm3Metal::Impl::run_slice(const int32_t* tok, int T, std::vector<float>& lo
                 ggml_free(fuse_ctx);
                 fuse_ctx = nullptr;
                 fuse_h = nullptr;
+                share_top = nullptr;
                 if (!ok) return false;
             }
             continue;
