@@ -558,7 +558,13 @@ static bool gpu_select_ok(const Mm3Geometry& g) {
 // sparse decodes at 12.3 tok/s against dense's 2.5, and at short context the two are level
 // (~17 vs ~16).  So: sparse for decode-sized slices (T <= 8 also covers a DSpark verify window),
 // dense for everything bigger.  Default on; MAYA_MM3_NO_SPARSE forces the dense path everywhere.
+static bool kv_q4() {
+    static const bool on = std::getenv("MAYA_MM3_KV_Q4") != nullptr;
+    return on;
+}
+
 static bool sparse_slice(int T) {
+    if (kv_q4()) return false;  // graph-op sparse reads the caches with get_rows; Q4 needs the fused kernel
     if (std::getenv("MAYA_MM3_NO_SPARSE")) return false;
     return T <= 8;
 }
@@ -570,6 +576,7 @@ static bool sparse_slice(int T) {
 // A/B runs.  Compiled out entirely without the ggml patch.
 static int fused_attn_mode() {
 #ifdef MAYA_METAL_SPARSE_MSA
+    if (kv_q4()) return 1;
     if (std::getenv("MAYA_MM3_NO_FUSED")) return 0;
     const char* v = std::getenv("MAYA_MM3_FUSED_ATTN");
     if (!v || !*v) return 1;
