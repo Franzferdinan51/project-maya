@@ -1681,6 +1681,9 @@ class StrataEngine:
             sb = tune.get("spec_backoff")   # the MiniMax engine's adaptive draft backoff: off (0) / on (1)
             if isinstance(sb, int) and not isinstance(sb, bool) and sb in (0, 1):
                 tune_keys += f" spec_backoff={sb}"
+            ssx = tune.get("spec_sample")   # the MiniMax engine's speculative sampling vs greedy verify: off (0) / on (1)
+            if isinstance(ssx, int) and not isinstance(ssx, bool) and ssx in (0, 1):
+                tune_keys += f" spec_sample={ssx}"
             ct = tune.get("cpu_threads")   # the GLM engine's CPU lane threads (more: MAYA_GLM_CPU_LANE_MAX)
             if isinstance(ct, int) and not isinstance(ct, bool) and ct > 0:
                 tune_keys += f" cpu_threads={ct}"

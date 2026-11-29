@@ -36,8 +36,7 @@ namespace {
 
 // The pick itself, in place on the working copy s (nv logits; bias and penalties are
 // applied to it here).  ids is caller-kept scratch for the top-k index list.
-int32_t pick_from(float* s, const int nv, const Sampling& p, const std::vector<int32_t>& hist,
-                  std::vector<int32_t>& ids) {
+void apply_bias_pen(float* s, const int nv, const Sampling& p, const std::vector<int32_t>& hist) {
     for (const auto& [id, b] : p.bias) s[(size_t) id] += b;
     if (p.pen_n > 0 && !hist.empty()) {   // llama.cpp's penalties on the window's counts
         const size_t h = std::min<size_t>((size_t) std::min(p.pen_n, kPenCap), hist.size());
@@ -58,12 +57,12 @@ int32_t pick_from(float* s, const int nv, const Sampling& p, const std::vector<i
             s[(size_t) v] = l;
         }
     }
-    if (p.greedy || p.temperature <= 0.0f) {   // the argmax, ties to the lower id
-        int best = 0;
-        for (int v = 1; v < nv; ++v)
-            if (s[(size_t) v] > s[(size_t) best]) best = v;
-        return best;
-    }
+}
+
+// The truncation chain on shaped logits: top-k (partial sort, ties to the lower id),
+// top-p over that list, min-p.  Returns the kept count; ids[0..kept) are the kept
+// tokens in descending shaped-logit order.
+int truncate_kept(float* s, const int nv, const Sampling& p, std::vector<int32_t>& ids) {
     const int k = std::min(nv, (p.top_k > 0 && p.top_k < kTopKMax) ? p.top_k : kTopKMax);
     ids.resize((size_t) nv);
     for (int v = 0; v < nv; ++v) ids[(size_t) v] = v;
@@ -95,7 +94,19 @@ int32_t pick_from(float* s, const int nv, const Sampling& p, const std::vector<i
                 break;
             }
     }
-    n_keep = std::max(n_keep, 1);
+    return std::max(n_keep, 1);
+}
+
+int32_t pick_from(float* s, const int nv, const Sampling& p, const std::vector<int32_t>& hist,
+                  std::vector<int32_t>& ids) {
+    apply_bias_pen(s, nv, p, hist);
+    if (p.greedy || p.temperature <= 0.0f) {   // the argmax, ties to the lower id
+        int best = 0;
+        for (int v = 1; v < nv; ++v)
+            if (s[(size_t) v] > s[(size_t) best]) best = v;
+        return best;
+    }
+    const int n_keep = truncate_kept(s, nv, p, ids);
     const float inv_t = 1.0f / p.temperature;
     float mx = s[(size_t) ids[0]] * inv_t;
     for (int i = 1; i < n_keep; ++i) mx = std::fmax(mx, s[(size_t) ids[(size_t) i]] * inv_t);
@@ -116,6 +127,36 @@ int32_t pick(const std::vector<float>& logits, const Sampling& p, const std::vec
     PickScratch sc;
     sc.s = logits;
     return pick_from(sc.s.data(), (int) logits.size(), p, hist, sc.ids);
+}
+
+bool shaped_dist(const float* logits, size_t n, const Sampling& p, const std::vector<int32_t>& hist,
+                 PickScratch& sc, std::vector<std::pair<int32_t, float>>& kept) {
+    sc.s.resize(n);
+    for (size_t v = 0; v < n; ++v) {
+        if (!std::isfinite(logits[v])) return false;
+        sc.s[v] = logits[v];
+    }
+    float* s = sc.s.data();
+    const int nv = (int) n;
+    apply_bias_pen(s, nv, p, hist);
+    kept.clear();
+    if (p.greedy || p.temperature <= 0.0f) {
+        int best = 0;
+        for (int v = 1; v < nv; ++v)
+            if (s[(size_t) v] > s[(size_t) best]) best = v;
+        kept.push_back({best, 1.0f});
+        return true;
+    }
+    const int n_keep = truncate_kept(s, nv, p, sc.ids);
+    const float inv_t = 1.0f / p.temperature;
+    float mx = s[(size_t) sc.ids[0]] * inv_t;
+    for (int i = 1; i < n_keep; ++i) mx = std::fmax(mx, s[(size_t) sc.ids[(size_t) i]] * inv_t);
+    double sum = 0.0;
+    for (int i = 0; i < n_keep; ++i) sum += std::exp((double) (s[(size_t) sc.ids[(size_t) i]] * inv_t) - (double) mx);
+    for (int i = 0; i < n_keep; ++i)
+        kept.push_back({sc.ids[(size_t) i],
+                        (float) (std::exp((double) (s[(size_t) sc.ids[(size_t) i]] * inv_t) - (double) mx) / sum)});
+    return true;
 }
 
 int32_t pick(const float* logits, size_t n, const Sampling& p, const std::vector<int32_t>& hist,

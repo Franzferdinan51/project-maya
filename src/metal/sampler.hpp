@@ -43,4 +43,11 @@ struct PickScratch {
 int32_t pick(const float* logits, size_t n, const Sampling& p, const std::vector<int32_t>& hist,
              PickScratch& sc);
 
+// The distribution pick() samples from, materialized: the kept set after bias,
+// penalties and the truncation chain, with post-temperature probabilities, in
+// descending shaped-logit order.  Greedy collapses to {(argmax, 1)}.  False on a
+// non-finite logit (pick's -1 case).  Speculative sampling verifies against this.
+bool shaped_dist(const float* logits, size_t n, const Sampling& p, const std::vector<int32_t>& hist,
+                 PickScratch& sc, std::vector<std::pair<int32_t, float>>& kept);
+
 }  // namespace maya::metal

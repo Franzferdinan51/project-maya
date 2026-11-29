@@ -2,6 +2,7 @@
 // the same idioms as mm3_metal.cpp: weights in a persistent backend context, one scheduler,
 // per-call graphs in a scratch context.
 #include "mm3_dspark.hpp"
+#include "sampler.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -267,6 +268,7 @@ struct Mm3Draft::Impl {
     ggml_tensor* ctx_acc = nullptr;   // F32 [D][kChunk]
 
     std::vector<float> last_hid, last_logits;
+    std::vector<float> last_vv, last_qp, last_qlse;
 
     ~Impl() {
         if (sched) ggml_backend_sched_free(sched);
@@ -590,7 +592,7 @@ bool Mm3Draft::context(const float* taps, int T, int64_t pos0, std::string& err)
 }
 
 bool Mm3Draft::propose(int32_t anchor, int64_t pos, int n, std::vector<int32_t>& drafts,
-                       std::vector<float>& confs, std::string& err) {
+                       std::vector<float>& confs, std::string& err, float sample_temp, uint64_t rng_seed, uint64_t rng_ctr) {
     Impl& p = *this->p;
     const Mm3DraftGeo& g = p.g;
     const int D = g.dim, V = g.vocab, R = g.rank, B = g.block;
@@ -680,6 +682,11 @@ bool Mm3Draft::propose(int32_t anchor, int64_t pos, int n, std::vector<int32_t>&
         for (int i = 0; i < B; ++i)
             for (int vv = 0; vv < V; ++vv) p.last_logits[(size_t) i * V + vv] = lb[(size_t) i * V + vv];
     }
+    if (sample_temp > 0.0f) {
+        p.last_vv.assign((size_t) B * V, 0.0f);
+        p.last_qp.assign((size_t) n, 0.0f);
+        p.last_qlse.assign((size_t) n, 0.0f);
+    }
     // the Markov chain on the host; the bias of a row is one small GEMV graph
     int32_t prev = anchor;
     for (int i = 0; i < n; ++i) {
@@ -699,12 +706,34 @@ bool Mm3Draft::propose(int32_t anchor, int64_t pos, int n, std::vector<int32_t>&
         ggml_backend_tensor_get(ef, eh.data(), 0, eh.size() * 4);
         const float* lg = &p.last_logits[(size_t) i * V];
         int32_t pick = 0;
-        float best = -INFINITY;
-        for (int vv = 0; vv < V; ++vv) {
-            const float s = lg[vv] + bh[(size_t) vv];
-            if (s > best) {
-                best = s;
-                pick = vv;
+        if (sample_temp > 0.0f) {
+            float* vrow = &p.last_vv[(size_t) i * V];
+            const float inv_t = 1.0f / sample_temp;
+            float mx = -INFINITY;
+            for (int vv = 0; vv < V; ++vv) {
+                vrow[vv] = lg[vv] + bh[(size_t) vv];
+                mx = std::fmax(mx, vrow[vv] * inv_t);
+            }
+            double sum = 0.0;
+            for (int vv = 0; vv < V; ++vv) sum += std::exp((double) vrow[vv] * inv_t - (double) mx);
+            const double lse = (double) mx + std::log(sum);
+            const double u = (double) philox_uniform(rng_seed, rng_ctr + (uint64_t) i);
+            double cum = 0.0;
+            pick = V - 1;
+            for (int vv = 0; vv < V; ++vv) {
+                cum += std::exp((double) vrow[vv] * inv_t - lse);
+                if (u < cum) { pick = vv; break; }
+            }
+            p.last_qlse[(size_t) i] = (float) lse;
+            p.last_qp[(size_t) i] = (float) std::exp((double) vrow[pick] * inv_t - lse);
+        } else {
+            float best = -INFINITY;
+            for (int vv = 0; vv < V; ++vv) {
+                const float s = lg[vv] + bh[(size_t) vv];
+                if (s > best) {
+                    best = s;
+                    pick = vv;
+                }
             }
         }
         double dot = p.cb;
@@ -726,5 +755,8 @@ void Mm3Draft::reset_context() { p->hi = 0; }
 int64_t Mm3Draft::context_hi() const { return p->hi; }
 const std::vector<float>& Mm3Draft::last_hid() const { return p->last_hid; }
 const std::vector<float>& Mm3Draft::last_logits() const { return p->last_logits; }
+const std::vector<float>& Mm3Draft::last_vv() const { return p->last_vv; }
+const std::vector<float>& Mm3Draft::last_qp() const { return p->last_qp; }
+const std::vector<float>& Mm3Draft::last_qlse() const { return p->last_qlse; }
 
 }  // namespace maya::metal
