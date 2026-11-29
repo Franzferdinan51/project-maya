@@ -72,6 +72,12 @@ class Mm3Metal {
     int draft_block() const;   // proposals a round offers (0: no draft loaded)
     bool draft_propose(int32_t anchor, int64_t pos, int n, std::vector<int32_t>& drafts,
                        std::vector<float>& confs, std::string& err);
+    // speculative-sampling propose: drafts drawn from the drafter's distribution at
+    // temp; qprobs/qlse out per draft, vv borrows the biased logit rows [n][vocab]
+    bool draft_propose_s(int32_t anchor, int64_t pos, int n, std::vector<int32_t>& drafts,
+                         std::vector<float>& confs, std::vector<float>& qprobs,
+                         std::vector<float>& qlse, const std::vector<float>*& vv, float temp,
+                         uint64_t rng_seed, uint64_t rng_ctr, std::string& err);
     // appends ids (at most one slice) at the current position; logits of EVERY row out,
     // row-major [ids][n_vocab]
     bool forward_rows(const std::vector<int32_t>& ids, std::vector<float>& rows, std::string& err);

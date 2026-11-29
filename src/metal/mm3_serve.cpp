@@ -108,7 +108,7 @@ struct Server {
     const int loop_w_answer = env_int("MAYA_MM3_LOOP_ANSWER", 1024);
     int chunk = 512;                  // prompt tokens a forward() takes (serve())
     bool spec_on = true;        // DSpark drafting when a draft is loaded (a GEN's spec= overrides)
-    float conf_floor = 0.7f;    // a round verifies the drafts before the first below this confidence
+    float conf_floor = 0.3f;    // a round verifies the drafts before the first below this confidence
     float draft_cost = 0.0f;    // > 0: ... and before the first whose confidences' product is below it
     bool backoff_on = false;     // adaptive draft backoff (spec_backoff.hpp; a GEN's spec_backoff= overrides)
 
@@ -129,6 +129,7 @@ struct Server {
         int32_t think_end = -1;
         int spec_req = -1;      // GEN spec: -1 the engine default, 0/1 off, >= 2 on
         float conf_req = -1.0f;   // GEN dspark_conf / spec_min_p: the round's confidence floor
+        int spec_sample_req = -1;   // GEN spec_sample: speculative sampling vs greedy verify
         int boff_req = -1;      // GEN spec_backoff: -1 the engine default, 0/1 off/on
         int pen_n = 0;
         float pen_repeat = 1.0f, pen_freq = 0.0f, pen_present = 0.0f;
@@ -156,6 +157,7 @@ struct Server {
                 spec_req = sv == 1 ? 0 : sv >= 2 ? 1 : spec_req;
             }
             else if (k == "dspark_conf" || k == "spec_min_p") conf_req = (float) std::atof(v.c_str());
+            else if (k == "spec_sample") spec_sample_req = std::atoi(v.c_str()) != 0 ? 1 : 0;
             else if (k == "spec_backoff") boff_req = std::atoi(v.c_str()) != 0 ? 1 : 0;
             else if (k == "spec_n_min" || k == "spec_cum") {
                 // accepted, as on the GLM engine; the DSpark round's cut is the confidence floor
@@ -224,11 +226,11 @@ struct Server {
         if (max_new <= 0)
             return err("the prompt (" + std::to_string(prompt.size()) + " tokens) fills the context (" +
                        std::to_string(model.max_context()) + ")");
-        run(prompt, max_new, sp, think_budget, think_end, spec_req, conf_req, boff_req);
+        run(prompt, max_new, sp, think_budget, think_end, spec_req, conf_req, boff_req, spec_sample_req);
     }
 
     void run(const std::vector<int32_t>& prompt, int64_t max_new, Sampling sp, int64_t think_budget,
-             int32_t think_end, int spec_req, float conf_req, int boff_req) {
+             int32_t think_end, int spec_req, float conf_req, int boff_req, int spec_sample_req) {
         const int n_vocab = model.geometry().n_vocab;
         const std::vector<int32_t>& eos = model.geometry().eos;
         std::string e;
@@ -430,9 +432,21 @@ struct Server {
                     if (in.wrap.load()) room = 0;
                     std::vector<int32_t> drafts;
                     std::vector<float> confs;
+                    std::vector<float> qprobs, qlse;
+                    const std::vector<float>* vvrows = nullptr;
+                    // speculative sampling is live for this round when the request samples,
+                    // no token is being forced, and neither the GEN key nor the env vetoes it
+                    const bool ss = (spec_sample_req >= 0 ? spec_sample_req != 0
+                                                          : std::getenv("MAYA_MM3_SPEC_SAMPLE") != nullptr) &&
+                                    !sp.greedy && sp.temperature > 0.0f && forced < 0;
                     int k = 0;
                     if (room > 0) {
-                        if (!model.draft_propose(y, pos, B, drafts, confs, e)) {
+                        const bool pok = ss ? model.draft_propose_s(y, pos, B, drafts, confs, qprobs,
+                                                                    qlse, vvrows, sp.temperature,
+                                                                    sp.seed, sp.counter, e)
+                                            : model.draft_propose(y, pos, B, drafts, confs, e);
+                        if (ss) sp.counter += (uint64_t) B;
+                        if (!pok) {
                             model.reset();
                             cached.clear();
                             return err(e);
@@ -481,7 +495,76 @@ struct Server {
                     int kept = 0;
                     int32_t next = -1;
                     bool ended = false;
-                    for (int i = 0; i <= k; ++i) {
+                    if (ss) {
+                        // speculative sampling against the serve's own shaped distribution:
+                        // the emitted tokens are distributed exactly as plain sampling's
+                        for (int i = 0; i <= k; ++i) {
+                            if (i == k) {
+                                next = pick_one(rows.data() + (size_t) i * n_vocab);
+                                if (bad) {
+                                    model.reset();
+                                    cached.clear();
+                                    return err("non-finite logits");
+                                }
+                                break;
+                            }
+                            std::vector<std::pair<int32_t, float>> kept_dist;
+                            if (!shaped_dist(rows.data() + (size_t) i * n_vocab, (size_t) n_vocab, sp,
+                                             pen_hist, pick_scratch, kept_dist)) {
+                                model.reset();
+                                cached.clear();
+                                return err("non-finite logits");
+                            }
+                            const int32_t x = drafts[(size_t) i];
+                            float px = 0.0f;
+                            for (const auto& kv : kept_dist)
+                                if (kv.first == x) { px = kv.second; break; }
+                            const float qx = qprobs[(size_t) i];
+                            const float u = philox_uniform(sp.seed, sp.counter++);
+                            if (qx > 0.0f && u < std::min(1.0f, px / qx)) {
+                                ++d_acc;
+                                if (!on_token(x)) {   // written, but never fed (the rewind below)
+                                    ended = true;
+                                    kept = i;
+                                    break;
+                                }
+                                kept = i + 1;
+                                continue;
+                            }
+                            // rejection: the correction comes from the residual (p - q)+,
+                            // whose support lies inside p's kept set
+                            const float inv_t = 1.0f / sp.temperature;
+                            const float* vrow = vvrows->data() + (size_t) i * n_vocab;
+                            std::vector<std::pair<int32_t, double>> res;
+                            double wsum = 0.0;
+                            for (const auto& kv : kept_dist) {
+                                const double qv = std::exp((double) vrow[kv.first] * inv_t -
+                                                           (double) qlse[(size_t) i]);
+                                const double w = std::max(0.0, (double) kv.second - qv);
+                                if (w > 0.0) {
+                                    res.push_back({kv.first, w});
+                                    wsum += w;
+                                }
+                            }
+                            if (res.empty() || wsum <= 0.0) {
+                                next = pick_one(rows.data() + (size_t) i * n_vocab);
+                            } else {
+                                const double u2 = (double) philox_uniform(sp.seed, sp.counter++);
+                                double cum = 0.0;
+                                next = res.back().first;
+                                for (const auto& kv : res) {
+                                    cum += kv.second / wsum;
+                                    if (u2 < cum) { next = kv.first; break; }
+                                }
+                            }
+                            if (bad) {
+                                model.reset();
+                                cached.clear();
+                                return err("non-finite logits");
+                            }
+                            break;
+                        }
+                    } else for (int i = 0; i <= k; ++i) {
                         const int32_t cand = pick_one(rows.data() + (size_t) i * n_vocab);
                         if (bad) {
                             model.reset();

@@ -663,6 +663,7 @@ bool Mm3Metal::Impl::run_slice(const int32_t* tok, int T, std::vector<float>& lo
     Builder* fuse_b = nullptr;
     ggml_tensor* fuse_h = nullptr;
     int fuse_layers = 0;   // layers built into the current fused graph
+    std::vector<std::pair<ggml_tensor*, int>> pending_taps;   // (tap tensor, tap index) awaiting the segment's end
     for (int il = 0; il < g.n_layer; ++il) {
         const bool last = il == g.n_layer - 1;
         ggml_tensor* logits_t = nullptr;
@@ -699,13 +700,21 @@ bool Mm3Metal::Impl::run_slice(const int32_t* tok, int T, std::vector<float>& lo
             }
             fuse_h = h2;
             ++fuse_layers;
-            const bool barrier = !fuse || last || tj >= 0 || ggml_graph_n_nodes(fuse_b->gf) > 16000 ||
+            if (tj >= 0 && tap_t) {
+                ggml_set_output(tap_t);   // keep the tap's buffer alive to the segment's end
+                pending_taps.push_back({tap_t, tj});
+            }
+            const bool barrier = !fuse || last || ggml_graph_n_nodes(fuse_b->gf) > 16000 ||
                                  (int64_t) fuse_layers * layer_bytes > fuse_byte_budget();
             if (barrier) {
                 std::vector<std::pair<ggml_tensor*, std::vector<uint8_t>>> up;
                 for (Upload& u : fuse_b->uploads) up.push_back({u.t, std::move(u.data)});
                 const bool ok = compute(fuse_b->gf, up, err);
-                if (ok) finish(logits_t, tap_t, tj, last);
+                if (ok) {
+                    finish(logits_t, nullptr, -1, last);
+                    for (auto& pt : pending_taps) finish(nullptr, pt.first, pt.second, false);
+                }
+                pending_taps.clear();
                 delete fuse_b;
                 fuse_b = nullptr;
                 fuse_layers = 0;
@@ -835,6 +844,25 @@ bool Mm3Metal::draft_propose(int32_t anchor, int64_t pos, int n, std::vector<int
         return true;
     }
     return p_->draft.propose(anchor, pos, n, drafts, confs, err);
+}
+
+bool Mm3Metal::draft_propose_s(int32_t anchor, int64_t pos, int n, std::vector<int32_t>& drafts,
+                               std::vector<float>& confs, std::vector<float>& qprobs,
+                               std::vector<float>& qlse, const std::vector<float>*& vv, float temp,
+                               uint64_t rng_seed, uint64_t rng_ctr, std::string& err) {
+    vv = nullptr;
+    if (!p_->has_draft) {
+        drafts.clear();
+        confs.clear();
+        qprobs.clear();
+        qlse.clear();
+        return true;
+    }
+    if (!p_->draft.propose(anchor, pos, n, drafts, confs, err, temp, rng_seed, rng_ctr)) return false;
+    qprobs = p_->draft.last_qp();
+    qlse = p_->draft.last_qlse();
+    vv = &p_->draft.last_vv();
+    return true;
 }
 
 bool Mm3Metal::forward_rows(const std::vector<int32_t>& tokens, std::vector<float>& rows, std::string& err) {

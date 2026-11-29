@@ -53,12 +53,22 @@ public:
     // up to n (<= block) drafts after `anchor` (at position pos; the context must hold pos-1
     // and before).  Drafts and their confidences out.  False only on a hard error; an empty
     // drafts vector with no error means "no room" (pos + block past the cache).
+    // sample_temp > 0: drafts are drawn from the drafter's own distribution
+    // softmax((logits + Markov bias) / sample_temp) with philox(rng_seed, rng_ctr + i)
+    // draws - the speculative-sampling mode; last_vv/last_qp/last_qlse are filled.
+    // sample_temp == 0: the original greedy argmax chain.
     bool propose(int32_t anchor, int64_t pos, int n, std::vector<int32_t>& drafts,
-                 std::vector<float>& confs, std::string& err);
+                 std::vector<float>& confs, std::string& err, float sample_temp = 0.0f,
+                 uint64_t rng_seed = 0, uint64_t rng_ctr = 0);
 
     // the last proposal's final hidden states [block][dim] and logits [block][vocab] (tests)
     const std::vector<float>& last_hid() const;
     const std::vector<float>& last_logits() const;
+    // sampling mode only: the biased draft logits rows [block][vocab] the picks were
+    // drawn from, q(pick) per draft, and logsumexp(row / T) per draft
+    const std::vector<float>& last_vv() const;
+    const std::vector<float>& last_qp() const;
+    const std::vector<float>& last_qlse() const;
 
 private:
     struct Impl;
