@@ -184,6 +184,7 @@
    "id": "max-context",
    "feature": "The positions one conversation holds (--max-context, also --ctx); INFO context / ctx",
    "covers": [
+    "branch:serve/server.py:Service.context_room",
     "flag:--max-context",
     "flag:--ctx",
     "key:context",

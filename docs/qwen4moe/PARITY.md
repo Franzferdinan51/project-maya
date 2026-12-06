@@ -19,7 +19,7 @@ Statuses: `done` (maya-qwen4moe has it: its flag, key or setting is in `src/qwen
 
 - The flag counts are the plan's: every engine's and the 264 distinct ones.
 - docs/SETTINGS.md: 721 rows of its setting tables name a setting (ds4 206, hy4 116, ik2 79, maya 229, mm3 44, shared 47); 1 more names none and is not an item (`Models page: Refusal ablation`). 614 of the rows name an environment variable, 94 a flag (both: 3), 16 only a config, request or GEN key. The plan says about 600 engine-setting rows: that is the rows naming a variable (614).
-- Branches on a family, an engine_kind or an engine's program name: maya.py 139, serve/server.py 18, serve/models.py 52.
+- Branches on a family, an engine_kind or an engine's program name: maya.py 139, serve/server.py 19, serve/models.py 52.
 
 Rows: 115 (done 31, partial 23, planned 36, open 2, n/a 23).
 
@@ -570,6 +570,7 @@ The positions one conversation holds (--max-context, also --ctx); INFO context /
 - Flags: `--ctx` (ik2, ling), `--max-context` (maya, ds4, mm3, hy4, ik2, ling)
 - INFO / STAT keys: `context` (maya, ds4, ling), `ctx` (mm3, hy4, ik2, ling)
 - docs/SETTINGS.md: 3 rows: `--max-context`, `--max-context`, `--max-context`
+- Branches: 1 in `serve/server.py:Service.context_room`
 
 ### maya-internals
 
@@ -2547,6 +2548,7 @@ Each test in `maya.py`, `serve/server.py`, `serve/models.py`, in the order of th
 | `serve/server.py` | `child_env` | `models.family(cfg) == "ik2" and "--drafting" in (cfg.get("args") or []) [family]` | ik2 | server-family |
 | `serve/server.py` | `child_env` | `models.family(cfg) == "qwen4moe" and "MAYA_Q4_DRAFT_IDS" not in env [family]` | qwen4moe | server-family |
 | `serve/server.py` | `speculation_modes` | `info.get("engine_kind") == "ling" and "spec" in info [engine_kind]` | ling | drafting-mode |
+| `serve/server.py` | `Service.context_room` | `info.get("engine_kind") == "ik2" [engine_kind]` | ik2 | max-context |
 | `serve/server.py` | `Service._save_context` | `"--ctx" in args[:-1] and models.family(cfg) == "ling" [family]` | ling | server-family |
 | `serve/server.py` | `Service._qwen4moe_guard` | `info.get("engine_kind") == "qwen4moe" [engine_kind]` | qwen4moe | server-apis |
 | `serve/server.py` | `ds4_one_gpu_switch_note` | `models.family(cfg) != "deepseek" or cfg.get("backend") != "hip" or len(gpu_list(cfg)) > 1 [family]` | ds4 | mixed-vendors |
