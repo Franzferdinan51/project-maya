@@ -652,7 +652,14 @@ int serve(Mm3Metal& model, const std::vector<std::string>& args) {
     std::thread reader([&] { s.in.run(); });
     reader.detach();   // blocked in getline until stdin closes; the process exits around it
     std::string line;
-    auto quit = [] {
+    auto quit = [&] {
+        // FlashKV: a clean serve exit saves the KV session (spill + meta), so the next start
+        // with MAYA_MM3_KV_SSD_RESTORE resumes where this one left off
+        if (std::getenv("MAYA_MM3_KV_SSD") && model.position() > 0) {
+            std::string kerr;
+            if (!model.save_kv_session(kerr))
+                std::fprintf(stderr, "kv save on quit failed: %s\n", kerr.c_str());
+        }
         std::fflush(stdout);
         std::fflush(stderr);
         std::_Exit(0);

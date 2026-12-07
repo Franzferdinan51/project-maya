@@ -174,3 +174,29 @@ changes only how many tokens a pass produces, never which tokens.
 
 The GLM engine is unchanged tonight: 33.7 tok/s standalone with its MTP drafting already on
 through the server.
+
+## Progress — 2026-12-07 (FlashKV: SSD-backed paged KV, branch mm3-flashkv)
+
+MFlashKV's design (MiniMax's model–storage co-design paper; the released repo is only its
+CUDA/Ascend transport and cannot run here) adapted to this engine, behind `MAYA_MM3_KV_SSD=1`,
+default off. Full design + gates: docs/FLASHKV-DESIGN.md.
+
+- **Stage 1**: `src/mm3/mm3_kvstore.hpp` — a sparse page store (one block of one layer per
+  page, K half then V half, one pread per page) and an exact-LRU RAM pool over it with a
+  prefetch worker. 20 unit checks in `tests/mm3_kvstore_test.cpp`, which doubles as the
+  trace-replay harness for the hit-rate gate.
+- **Stage 2**: `ggml_sparse_msa_paged` (third_party/ggml/metal-sparse-msa-paged.patch) — the
+  fused sparse consumer resolving selected blocks through a host-built page table (pool slot,
+  resident-window slot, or absent-and-skipped), causality always from the logical block id.
+  The layers' caches are resident windows (`MAYA_MM3_KV_SSD_WIN`, default 8192 positions);
+  per layer, graph A writes the window + runs the indexer, the host spills and resolves,
+  graph B attends over the shared pool tensors (`MAYA_MM3_KV_SSD_GB`, default 8).
+  `MAYA_MM3_KV_TRACE=<file>` dumps real selection traces. v1 limits: expert pool off,
+  DSpark verify slices fit one block inside the window.
+- **Stage 3**: sessions persist on disk — `MAYA_MM3_KV_SSD_SAVE` / serve QUIT saves
+  (spill + session.meta), `MAYA_MM3_KV_SSD_RESTORE=1` resumes at the saved position.
+
+Status: builds clean with the paged path compiled in; **no gate has run yet** — the MiniMax
+pack is not on the machine (deleted 2026-11-29; re-download is queued behind other work).
+The gates (temp-0 identity vs resident, ≤10% decode loss at 150K, a 256K run, real-trace
+replay ≥90% coverage) are the merge bar, unchanged.

@@ -959,7 +959,8 @@ void Mm3Metal::Impl::kv_reset_state() {
     kv_slot_ver.assign((size_t) kv_pool_pages, 0);
     if (kv_store) kv_pool.reset(new mm3kv::PagePool(*kv_store, (size_t) kv_pool_pages));
     kv_saved_pos = 0;
-    kv_restore_pos = 0;
+    // kv_restore_pos survives reset(): load() reads the meta in init_state, then reset() runs
+    // before kv_apply_restore consumes it - clearing it here would silently drop every restore
 }
 
 void Mm3Metal::Impl::kv_apply_restore() {
@@ -1169,6 +1170,7 @@ bool Mm3Metal::load(const std::string& path, int64_t max_ctx, std::string& err) 
     if (m.kv_ssd && m.kv_restore_pos > 0) {
         m.kv_apply_restore();
         m.pos = m.kv_restore_pos;
+        m.kv_restore_pos = 0;   // consumed: a later reset() starts a fresh session, not a restore
     }
     return true;
 }
