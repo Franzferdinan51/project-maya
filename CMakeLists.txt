@@ -698,6 +698,10 @@ if(MAYA_BUILD_TESTS)
   add_executable(mm3_ablate_test tests/mm3_ablate_test.cpp)
   target_link_libraries(mm3_ablate_test PRIVATE maya_artifact)
   add_test(NAME mm3_ablate_test COMMAND mm3_ablate_test)
+  # FlashKV stage 1: the SSD page store and exact-LRU pool over it (host code only, no model, no GPU)
+  add_executable(mm3_kvstore_test tests/mm3_kvstore_test.cpp)
+  target_link_libraries(mm3_kvstore_test PRIVATE maya_warnings)
+  add_test(NAME mm3_kvstore_test COMMAND mm3_kvstore_test)
   # maya-ds4's trunk expert placement (src/ds4/ds4_place.hpp): the shipped profile on the 2.25bpw EXL3 pack's experts
   # gives the slots and statics a real load printed, the functions match the engine's own code, and DS4_RECENT_FIT=1 /
   # 2 keep a recent slot in every layer of 3 or more slots within the budget (host code only, no model, no GPU)

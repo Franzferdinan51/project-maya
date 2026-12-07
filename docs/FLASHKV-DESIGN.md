@@ -99,11 +99,18 @@ pool warming. Hit rate is measured, not assumed (stage 1 gate).
 ## Stages
 
 - **0 — this doc** + code mapping. Done 2026-12-07.
-- **1 — page store + LRU pool as a standalone component** with unit
-  tests in the repo's existing *_test.cpp pattern, plus a trace-driven
-  simulator: record real indexer selections from a 150K run, replay
-  them against the pool, measure hit rate / fault stalls before any
-  graph surgery. (Needs the MiniMax pack back — see blockers.)
+- **1 — page store + LRU pool as a standalone component** — DONE
+  2026-12-07 (the component half): `src/mm3/mm3_kvstore.hpp` (PageStore:
+  sparse fixed-offset pages, one pread each; PagePool: exact LRU across
+  layers, pin-safe eviction, write-through store_page, prefetch worker
+  with in-flight dedup) + `tests/mm3_kvstore_test.cpp`, 20 checks, all
+  passing on Linux and macOS/clang, wired into CMake/ctest. The test
+  binary doubles as the trace-replay harness (`<trace.csv> <pool_pages>`,
+  previous-step selections as the predictor): on a synthetic
+  drifting-locality trace it reports 43.4% faults at a 64-page pool vs
+  3.8% at 512 pages — harness proven, numbers synthetic only. Still
+  owed: the real-trace replay, which needs indexer selection dumps from
+  a live 150K run (stage 2) and the MiniMax pack (see blockers).
 - **2 — wire into mm3_metal** behind `MAYA_MM3_KV_SSD=1`, page table in
   the fused sparse path only (graph-op fallback path stays resident).
 - **3 — persistent sessions**: serve-level save/resume of the KV store.
