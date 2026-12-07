@@ -27,6 +27,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <filesystem>
+#include <fstream>
 #include <numeric>
 
 namespace maya::metal {
@@ -54,6 +56,8 @@ struct Builder {
     int routed_il = -1;               // pool mode: this graph ended at layer routed_il's router
     ggml_tensor** stream_out = nullptr;   // graph2: also hand back the layer's output stream (a draft tap)
     ggml_tensor* pos_i = nullptr;         // graph1's position input, kept for select()'s gathers
+    int64_t cache_win = 0;            // FlashKV: the caches are windows of this many positions (graph1's writes wrap)
+    ggml_tensor* pt_in = nullptr;     // FlashKV: the page-table input for attend_fused_paged
 
     ggml_tensor* input(ggml_type type, int64_t ne0, int64_t ne1, const void* data, size_t bytes,
                        int64_t ne2 = 1) {
@@ -142,13 +146,14 @@ struct Builder {
         ggml_tensor* q = ggml_reshape_3d(ctx, mm(m.wl(il, "attn_q.weight"), xn), g.head_dim, g.n_head, T);
         q = rope(rms(q, m.wl(il, "attn_q_norm.weight")), pos);
         expand(ggml_cpy(ctx, q, cols3(m.c_q)));
+        const int64_t coff = cache_win ? (p0 % cache_win) : p0;   // FlashKV: the window's write offset
         ggml_tensor* k = ggml_reshape_3d(ctx, mm(m.wl(il, "attn_k.weight"), xn), g.head_dim, g.n_kv, T);
         k = rope(rms(k, m.wl(il, "attn_k_norm.weight")), pos);
         ggml_tensor* v = ggml_reshape_3d(ctx, mm(m.wl(il, "attn_v.weight"), xn), g.head_dim, g.n_kv, T);
         expand(ggml_cpy(ctx, k, ggml_view_3d(ctx, s.kc, g.head_dim, g.n_kv, T, s.kc->nb[1], s.kc->nb[2],
-                                             (size_t) p0 * s.kc->nb[2])));
+                                             (size_t) coff * s.kc->nb[2])));
         expand(ggml_cpy(ctx, v, ggml_view_3d(ctx, s.vc, g.head_dim, g.n_kv, T, s.vc->nb[1], s.vc->nb[2],
-                                             (size_t) p0 * s.vc->nb[2])));
+                                             (size_t) coff * s.vc->nb[2])));
 
         ggml_tensor* iq = ggml_reshape_3d(ctx, mm(m.wl(il, "indexer.q_proj.weight"), xn), g.ix_dim, g.ix_heads, T);
         iq = rope(rms(iq, m.wl(il, "indexer.q_norm.weight")), pos);
@@ -405,6 +410,26 @@ struct Builder {
     ggml_tensor* graph2_fused(int il, ggml_tensor* top, bool last, ggml_tensor** logits_out,
                               ggml_tensor* h_in = nullptr) {
         return graph2_tail(il, attend_fused(il, top), last, logits_out, h_in);
+    }
+
+    // the FlashKV consumer (ggml_sparse_msa_paged): the kept blocks resolve through the host's
+    // page table (pt_in) into the shared pool caches or this layer's resident window (s.kc/s.vc)
+    ggml_tensor* attend_fused_paged(int il, ggml_tensor* top) {
+#ifdef MAYA_METAL_SPARSE_MSA_PAGED
+        const Mm3LayerState& s = m.ls[(size_t) il];
+        const float scale = 1.0f / std::sqrt((float) g.head_dim);
+        ggml_tensor* o = ggml_sparse_msa_paged(ctx, cols3(m.c_q), m.kvp_k, m.kvp_v, top, pt_in, s.kc, s.vc,
+                                               scale, (int) p0, (int) g.ix_blk);
+        return ggml_cont(ctx, ggml_reshape_2d(ctx, o, (int64_t) g.n_head * g.head_dim, T));
+#else
+        (void) il;
+        (void) top;
+        return nullptr;   // never called: run_slice_paged refuses without the paged patch
+#endif
+    }
+    ggml_tensor* graph2_fused_paged(int il, ggml_tensor* top, bool last, ggml_tensor** logits_out,
+                                    ggml_tensor* h_in) {
+        return graph2_tail(il, attend_fused_paged(il, top), last, logits_out, h_in);
     }
 
     // graph 2 with the sparse consumer: attend_sparse over select_top's kept blocks, then the
@@ -723,6 +748,9 @@ bool Mm3Metal::Impl::run_slice(const int32_t* tok, int T, std::vector<float>& lo
                                       return e ? std::max(1, std::atoi(e)) : 1; }();
     ggml_tensor* share_top = nullptr;
     std::vector<std::pair<ggml_tensor*, int>> pending_taps;   // (tap tensor, tap index) awaiting the segment's end
+    if (kv_ssd)
+        return run_slice_paged(tok, T, logits, err, logits_rows, rows_out, finish, tap_j, taps_stage,
+                               has_draft);
     for (int il = 0; il < g.n_layer; ++il) {
         const bool last = il == g.n_layer - 1;
         ggml_tensor* logits_t = nullptr;
@@ -873,6 +901,250 @@ bool Mm3Metal::Impl::run_slice(const int32_t* tok, int T, std::vector<float>& lo
     return true;
 }
 
+// ---------------------------------------------------------------- FlashKV (MAYA_MM3_KV_SSD)
+//
+// The paged forward (docs/FLASHKV-DESIGN.md): the layers' kc/vc are resident windows of kv_win
+// positions. A sub-slice never crosses a window wrap and never exceeds one indexer block, so a
+// layer's cache writes land inside one window block per cache. Per layer the flow is two graphs
+// with a host step between them - graph A writes the new K/V into the window and runs the
+// indexer to its top-k, the host resolves those blocks through the page table (window first,
+// then the SSD-backed pool, faulting pages in and syncing their bytes into the shared pool
+// tensors), and graph B runs the paged fused consumer over the table. The indexer cache stays
+// fully resident: it is what makes the selections the table is built from.
+
+bool Mm3Metal::Impl::kv_spill_wb(int il, int64_t wb, std::string& err) {
+    const Mm3LayerState& s = ls[(size_t) il];
+    const int32_t lb = kv_win_blk[(size_t) il][(size_t) wb];
+    if (lb < 0 || kv_on_disk[(size_t) il][(size_t) lb]) return true;
+    const size_t kb = (size_t) g.ix_blk * s.kc->nb[2];   // vc shares kc's shape and type
+    std::vector<uint8_t> page(kv_store->page_bytes());
+    ggml_backend_tensor_get(s.kc, page.data(), (size_t) wb * kb, kb);
+    ggml_backend_tensor_get(s.vc, page.data() + kb, (size_t) wb * kb, kb);
+    if (!kv_pool->store_page(mm3kv::page_id((uint32_t) il, (uint64_t) lb, (uint64_t) kv_pages_ctx),
+                             page.data())) {
+        err = "FlashKV: the KV store refused a spilled block";
+        return false;
+    }
+    kv_on_disk[(size_t) il][(size_t) lb] = 1;
+    return true;
+}
+
+bool Mm3Metal::Impl::kv_spill_all(std::string& err) {
+    const int64_t wblk = kv_win / g.ix_blk;
+    for (int il = 0; il < g.n_layer; ++il)
+        for (int64_t wb = 0; wb < wblk; ++wb)
+            if (!kv_spill_wb(il, wb, err)) return false;
+    if (!kv_store->sync()) {
+        err = "FlashKV: the KV store would not sync";
+        return false;
+    }
+    return true;
+}
+
+bool Mm3Metal::Impl::kv_write_meta(int64_t at_pos, std::string& err) {
+    const ggml_type kv_type = std::getenv("MAYA_MM3_KV_Q4") ? GGML_TYPE_Q4_0 : GGML_TYPE_BF16;
+    std::ofstream out(kv_ssd_dir + "/session.meta", std::ios::trunc);
+    if (!out) {
+        err = "FlashKV: cannot write the session meta in " + kv_ssd_dir;
+        return false;
+    }
+    out << "pos " << at_pos << "\nn_ctx " << n_ctx << "\nblk " << g.ix_blk << "\nhead_dim " << g.head_dim
+        << "\nn_kv " << g.n_kv << "\nkv_type " << (int) kv_type << "\nwin " << kv_win << "\n";
+    return (bool) out;
+}
+
+void Mm3Metal::Impl::kv_reset_state() {
+    kv_win_blk.assign((size_t) g.n_layer, std::vector<int32_t>((size_t) (kv_win / g.ix_blk), -1));
+    kv_on_disk.assign((size_t) g.n_layer, std::vector<uint8_t>((size_t) kv_pages_ctx, 0));
+    kv_slot_ver.assign((size_t) kv_pool_pages, 0);
+    if (kv_store) kv_pool.reset(new mm3kv::PagePool(*kv_store, (size_t) kv_pool_pages));
+    kv_saved_pos = 0;
+    kv_restore_pos = 0;
+}
+
+void Mm3Metal::Impl::kv_apply_restore() {
+    const int64_t blk = g.ix_blk;
+    const int64_t wblk = kv_win / blk;
+    const int64_t rb = kv_restore_pos / blk;   // the block holding the resume position (partly live)
+    std::vector<uint8_t> page(kv_store->page_bytes());
+    for (int il = 0; il < g.n_layer; ++il) {
+        Mm3LayerState& s = ls[(size_t) il];
+        const size_t kb = (size_t) blk * s.kc->nb[2];
+        for (int64_t b = 0; b < rb; ++b) kv_on_disk[(size_t) il][(size_t) b] = 1;
+        for (int64_t b = std::max<int64_t>(0, rb - wblk + 1); b <= rb; ++b) {
+            kv_win_blk[(size_t) il][(size_t) (b % wblk)] = (int32_t) b;
+            if (!kv_store->read(mm3kv::page_id((uint32_t) il, (uint64_t) b, (uint64_t) kv_pages_ctx),
+                                page.data()))
+                continue;
+            ggml_backend_tensor_set(s.kc, page.data(), (size_t) (b % wblk) * kb, kb);
+            ggml_backend_tensor_set(s.vc, page.data() + kb, (size_t) (b % wblk) * kb, kb);
+        }
+    }
+    kv_saved_pos = kv_restore_pos;
+}
+
+bool Mm3Metal::Impl::run_slice_paged(const int32_t* tok, int T, std::vector<float>& logits, std::string& err,
+                                     int logits_rows, std::vector<float>* rows_out,
+                                     const std::function<void(ggml_tensor*, ggml_tensor*, int, bool)>& finish,
+                                     const std::function<int(int)>& tap_j, std::vector<float>& taps_stage,
+                                     bool has_draft) {
+#ifdef MAYA_METAL_SPARSE_MSA_PAGED
+    (void) rows_out;   // the readbacks go through run_slice's finish, which holds it
+    if (!gpu_select_ok(g)) {
+        err = "FlashKV needs the in-graph block selection path";
+        return false;
+    }
+    if (fused_attn_mode() == 0) {
+        err = "FlashKV needs the fused sparse consumer (ggml_sparse_msa)";
+        return false;
+    }
+    const size_t mem = ggml_tensor_overhead() * kGraphNodes + ggml_graph_overhead_custom(kGraphNodes, false);
+    if (arena.size() < mem) arena.resize(mem);
+    const int64_t blk = g.ix_blk;
+    const int64_t wblk = kv_win / blk;
+    std::vector<int32_t> ids(tok, tok + T);
+    int done = 0;
+    while (done < T) {
+        const int64_t cur = pos + done;
+        int n;
+        if (has_draft) {
+            if (T > blk || cur % kv_win + T > kv_win) {
+                err = "FlashKV: a draft verify slice must fit one block inside the window";
+                return false;
+            }
+            n = T;
+        } else {
+            n = (int) std::min<int64_t>({(int64_t) (T - done), blk, kv_win - (cur % kv_win)});
+        }
+        const bool fin_slice = done + n == T;
+        for (int il = 0; il < g.n_layer; ++il) {
+            const bool last = il == g.n_layer - 1;
+            const bool fin = last && fin_slice;
+            Mm3LayerState& s = ls[(size_t) il];
+            // claim this sub-slice's window blocks: spill what they hold first, and mark the
+            // claimed blocks' disk copies stale (the window is the live copy from here on)
+            const int64_t wb0 = (cur % kv_win) / blk;
+            const int64_t wbn = (cur % kv_win + n - 1) / blk;
+            for (int64_t wb = wb0; wb <= wbn; ++wb) {
+                if (!kv_spill_wb(il, wb, err)) return false;
+                const int32_t lb = (int32_t) (cur / blk + (wb - wb0));
+                kv_win_blk[(size_t) il][(size_t) wb] = lb;
+                kv_on_disk[(size_t) il][(size_t) lb] = 0;
+            }
+            // graph A: projections, the windowed cache writes, the indexer scores, the top-k
+            std::vector<int32_t> topc;
+            int topk = 0;
+            {
+                ggml_init_params ip{mem, arena.data(), true};
+                ggml_context* ctx = ggml_init(ip);
+                Builder b{*this, g, ctx, ggml_new_graph_custom(ctx, kGraphNodes, false), n, cur, {}};
+                b.cache_win = kv_win;
+                ggml_tensor* idt = nullptr;
+                if (il == 0) idt = b.input(GGML_TYPE_I32, n, 1, ids.data() + done, (size_t) n * 4);
+                ggml_tensor* sc = b.graph1(il, idt);
+                Builder::SelTop sel = b.select_top(sc);
+                ggml_set_output(sel.top);
+                std::vector<std::pair<ggml_tensor*, std::vector<uint8_t>>> up;
+                for (Upload& u : b.uploads) up.push_back({u.t, std::move(u.data)});
+                const bool okc = compute(b.gf, up, err);
+                if (okc) {
+                    topk = (int) sel.top->ne[0];
+                    const int64_t s0 = sel.top->nb[0] / 4, s1 = sel.top->nb[1] / 4, s2 = sel.top->nb[2] / 4;
+                    std::vector<int32_t> raw(ggml_nbytes(sel.top) / 4);
+                    ggml_backend_tensor_get(sel.top, raw.data(), 0, raw.size() * 4);
+                    topc.assign((size_t) topk * g.ix_heads * n, 0);
+                    for (int t = 0; t < n; ++t)
+                        for (int h = 0; h < g.ix_heads; ++h)
+                            for (int j = 0; j < topk; ++j)
+                                topc[((size_t) t * g.ix_heads + h) * topk + j] =
+                                    raw[(size_t) (j * s0 + h * s1 + t * s2)];
+                }
+                ggml_free(ctx);
+                if (!okc) return false;
+            }
+            if (kv_trace) {
+                for (int t = 0; t < n; ++t)
+                    for (int h = 0; h < g.ix_heads; ++h)
+                        for (int j = 0; j < topk; ++j)
+                            std::fprintf(kv_trace, "%lld,%d,%d\n", (long long) (cur + t), il,
+                                         topc[((size_t) t * g.ix_heads + h) * topk + j]);
+                std::fflush(kv_trace);
+            }
+            // the page table: window first, then the pool. A block the table cannot place stays
+            // -1 and the kernel skips it - never read as another block.
+            std::vector<int32_t> pt((size_t) kv_pages_ctx, -1);
+            std::vector<int32_t> seen;
+            {
+                std::vector<char> inseen((size_t) kv_pages_ctx, 0);
+                for (int32_t lb : topc) {
+                    if (lb < 0 || lb >= kv_pages_ctx || inseen[(size_t) lb]) continue;
+                    inseen[(size_t) lb] = 1;
+                    seen.push_back(lb);
+                    if (kv_win_blk[(size_t) il][(size_t) (lb % wblk)] == lb) {
+                        pt[(size_t) lb] = (int32_t) (-(lb % wblk) - 2);
+                        continue;
+                    }
+                    if (!kv_on_disk[(size_t) il][(size_t) lb]) continue;
+                    const uint64_t pid = mm3kv::page_id((uint32_t) il, (uint64_t) lb, (uint64_t) kv_pages_ctx);
+                    const uint8_t* bytes = kv_pool->acquire(pid);
+                    if (!bytes) continue;
+                    const int slot = kv_pool->slot_of(pid);
+                    const uint64_t ver = kv_pool->version_of(pid);
+                    if (slot >= 0 && kv_slot_ver[(size_t) slot] != ver) {
+                        const size_t kb = (size_t) blk * s.kc->nb[2];
+                        ggml_backend_tensor_set(kvp_k, bytes, (size_t) slot * kb, kb);
+                        ggml_backend_tensor_set(kvp_v, bytes + kb, (size_t) slot * kb, kb);
+                        kv_slot_ver[(size_t) slot] = ver;
+                    }
+                    kv_pool->release(pid);
+                    pt[(size_t) lb] = slot;
+                }
+            }
+            // the next layer will likely want the same blocks: warm them while this layer runs
+            if (il + 1 < g.n_layer)
+                for (int32_t lb : seen)
+                    if (kv_on_disk[(size_t) (il + 1)][(size_t) lb])
+                        kv_pool->prefetch(mm3kv::page_id((uint32_t) (il + 1), (uint64_t) lb,
+                                                         (uint64_t) kv_pages_ctx));
+            // graph B: the paged fused consumer + the shared tail
+            {
+                ggml_init_params ip{mem, arena.data(), true};
+                ggml_context* ctx = ggml_init(ip);
+                Builder b{*this, g, ctx, ggml_new_graph_custom(ctx, kGraphNodes, false), n, cur, {}};
+                ggml_tensor* top_in = b.input(GGML_TYPE_I32, topk, g.ix_heads, topc.data(),
+                                              topc.size() * 4, n);
+                b.pt_in = b.input(GGML_TYPE_I32, kv_pages_ctx, 1, pt.data(), pt.size() * 4);
+                ggml_tensor* tap_t = nullptr;
+                const int tj = tap_j(il);
+                b.stream_out = tj >= 0 ? &tap_t : nullptr;
+                if (fin) b.logits_rows = logits_rows;
+                ggml_tensor* logits_t = nullptr;
+                b.graph2_fused_paged(il, top_in, fin, &logits_t, nullptr);
+                std::vector<std::pair<ggml_tensor*, std::vector<uint8_t>>> up;
+                for (Upload& u : b.uploads) up.push_back({u.t, std::move(u.data)});
+                const bool okc = compute(b.gf, up, err);
+                if (okc) finish(fin ? logits_t : nullptr, tap_t, tj, fin);
+                ggml_free(ctx);
+                if (!okc) return false;
+            }
+        }
+        done += n;
+    }
+    if (has_draft && !draft.context(taps_stage.data(), T, pos, err)) return false;
+    if (kv_save && pos + T - kv_saved_pos >= blk) {
+        if (!kv_spill_all(err)) return false;
+        if (!kv_write_meta(pos + T, err)) return false;
+        kv_saved_pos = pos + T;
+    }
+    return true;
+#else
+    (void) tok; (void) logits; (void) logits_rows; (void) rows_out; (void) finish; (void) tap_j;
+    (void) taps_stage; (void) has_draft;
+    err = "FlashKV: this build has no paged sparse-msa (the metal-sparse-msa-paged patch did not apply)";
+    return false;
+#endif
+}
+
 // ---------------------------------------------------------------- public API
 
 Mm3Metal::Mm3Metal() : p_(new Impl) {}
@@ -887,17 +1159,37 @@ bool Mm3Metal::load(const std::string& path, int64_t max_ctx, std::string& err) 
         return false;
     }
     m.n_ctx = max_ctx;
+    if (const char* d = std::getenv("MAYA_MM3_KV_SSD_DIR")) m.kv_ssd_dir = d;
+    else m.kv_ssd_dir = path + ".kvssd";
+    if (std::getenv("MAYA_MM3_KV_SSD")) std::filesystem::create_directories(m.kv_ssd_dir);
     if (!m.open_files(path, err) || !m.read_geometry(err) || !m.init_backends(err) || !m.load_weights(err) ||
         !m.init_state(err))
         return false;
     reset();
+    if (m.kv_ssd && m.kv_restore_pos > 0) {
+        m.kv_apply_restore();
+        m.pos = m.kv_restore_pos;
+    }
     return true;
 }
 
 void Mm3Metal::reset() {
     p_->pos = 0;
     p_->snap_pos = -1;
+    if (p_->kv_ssd) p_->kv_reset_state();
     if (p_->has_draft) p_->draft.reset_context();
+}
+
+bool Mm3Metal::save_kv_session(std::string& err) {
+    Impl& m = *p_;
+    if (!m.kv_ssd) {
+        err = "FlashKV is off (MAYA_MM3_KV_SSD is not set)";
+        return false;
+    }
+    if (!m.kv_spill_all(err)) return false;
+    if (!m.kv_write_meta(m.pos, err)) return false;
+    m.kv_saved_pos = m.pos;
+    return true;
 }
 
 void Mm3Metal::snapshot_save() { p_->snap_pos = p_->pos; }

@@ -61,13 +61,15 @@ set(_maya_mla_patch ${CMAKE_CURRENT_SOURCE_DIR}/third_party/ggml/metal-sparse-ml
 set(_maya_fa_patch ${CMAKE_CURRENT_SOURCE_DIR}/third_party/ggml/metal-tensor-fa.patch)
 set(_maya_alloc_patch ${CMAKE_CURRENT_SOURCE_DIR}/third_party/ggml/metal-allocator-free-blocks.patch)
 set(_maya_msa_patch ${CMAKE_CURRENT_SOURCE_DIR}/third_party/ggml/metal-sparse-msa.patch)
+set(_maya_pg_patch ${CMAKE_CURRENT_SOURCE_DIR}/third_party/ggml/metal-sparse-msa-paged.patch)
 set(_maya_mla_copy ${CMAKE_BINARY_DIR}/maya-ggml)
 file(SHA256 ${_maya_mla_patch} _maya_mla_patch_sha)
 file(SHA256 ${_maya_fa_patch} _maya_fa_patch_sha)
 file(SHA256 ${_maya_alloc_patch} _maya_alloc_patch_sha)
 file(SHA256 ${_maya_msa_patch} _maya_msa_patch_sha)
+file(SHA256 ${_maya_pg_patch} _maya_pg_patch_sha)
 file(SHA256 ${_maya_gg}/include/ggml.h _maya_mla_src_sha)
-set(_maya_mla_stamp "${_maya_gg}|${_maya_mla_src_sha}|${_maya_mla_patch_sha}|${_maya_fa_patch_sha}|${_maya_alloc_patch_sha}|${_maya_msa_patch_sha}")
+set(_maya_mla_stamp "${_maya_gg}|${_maya_mla_src_sha}|${_maya_mla_patch_sha}|${_maya_fa_patch_sha}|${_maya_alloc_patch_sha}|${_maya_msa_patch_sha}|${_maya_pg_patch_sha}")
 set(_maya_mla_done "")
 if(EXISTS ${_maya_mla_copy}/.maya-stamp)
   file(READ ${_maya_mla_copy}/.maya-stamp _maya_mla_done)
@@ -104,6 +106,20 @@ if(NOT _maya_mla_done STREQUAL _maya_mla_stamp)
         message(FATAL_ERROR "third_party/ggml/metal-sparse-msa.patch (made for the pinned ggml) does not apply on top of "
                             "the sparse-mla patch in ${_maya_mla_copy}:\n${_maya_msa_err}")
       endif()
+      # FlashKV's paged sparse-msa (ggml_sparse_msa_paged: a page table + resident window for the
+      # mm3 engine's SSD-backed KV). Opt-in at run time, so a patch that stops applying costs the
+      # feature, not the build: warn and continue without MAYA_METAL_SPARSE_MSA_PAGED (the probe
+      # below the patch block reads the verdict back out of the copied tree, so a reconfigure
+      # whose stamp already matches still gets it right).
+      execute_process(COMMAND ${CMAKE_COMMAND} -E env GIT_CEILING_DIRECTORIES=${CMAKE_BINARY_DIR}
+                              ${GIT_EXECUTABLE} apply --ignore-whitespace ${_maya_pg_patch}
+                      WORKING_DIRECTORY ${_maya_mla_copy} RESULT_VARIABLE _maya_pg_rc
+                      ERROR_VARIABLE _maya_pg_err)
+      if(NOT _maya_pg_rc EQUAL 0)
+        message(WARNING "third_party/ggml/metal-sparse-msa-paged.patch does not apply on top of the sparse-msa patch "
+                        "in ${_maya_mla_copy} - ggml is built without the paged sparse-msa kernels (FlashKV's "
+                        "MAYA_MM3_KV_SSD mode will refuse to load):\n${_maya_pg_err}")
+      endif()
       # The pinned ggml allocator's 256 free ranges can fragment during long
       # Metal prefill and abort at ~92K input tokens. Patch ONLY the copied ggml
       # tree, never the vendored llama.cpp checkout. Fail closed on patch drift.
@@ -123,7 +139,7 @@ if(NOT _maya_mla_done STREQUAL _maya_mla_stamp)
     endif()
   endif()
 endif()
-set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${_maya_mla_patch} ${_maya_fa_patch} ${_maya_alloc_patch} ${_maya_msa_patch} ${_maya_gg}/include/ggml.h)
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${_maya_mla_patch} ${_maya_fa_patch} ${_maya_alloc_patch} ${_maya_msa_patch} ${_maya_pg_patch} ${_maya_gg}/include/ggml.h)
 if(_maya_mla)
   add_subdirectory(${_maya_mla_copy} ${CMAKE_BINARY_DIR}/ggml EXCLUDE_FROM_ALL)
 else()
@@ -144,6 +160,17 @@ if(_maya_mla)
 endif()
 if(_maya_mla)
   target_compile_definitions(maya_metal PRIVATE MAYA_METAL_SPARSE_MSA=1)
+endif()
+# the paged kernels are in the copied tree only when their patch applied (see the patch block)
+set(_maya_msa_pg OFF)
+if(_maya_mla AND EXISTS ${_maya_mla_copy}/src/ggml-metal/kernels/misc.metal)
+  file(STRINGS ${_maya_mla_copy}/src/ggml-metal/kernels/misc.metal _maya_pg_probe REGEX "kernel_sparse_msa_pg" LIMIT_COUNT 1)
+  if(_maya_pg_probe)
+    set(_maya_msa_pg ON)
+  endif()
+endif()
+if(_maya_msa_pg)
+  target_compile_definitions(maya_metal PRIVATE MAYA_METAL_SPARSE_MSA_PAGED=1)
 endif()
 
 add_executable(maya-metal src/metal/main.cpp src/metal/serve.cpp)

@@ -113,9 +113,39 @@ pool warming. Hit rate is measured, not assumed (stage 1 gate).
   a live 150K run (stage 2) and the MiniMax pack (see blockers).
 - **2 — wire into mm3_metal** behind `MAYA_MM3_KV_SSD=1`, page table in
   the fused sparse path only (graph-op fallback path stays resident).
+  **CODE DONE 2026-12-07; gates not run yet (no pack — see blockers).**
+  As built: a new ggml op variant `ggml_sparse_msa_paged`
+  (third_party/ggml/metal-sparse-msa-paged.patch, applied after the
+  sparse-msa patch; cmake fails soft with a probe, so a drifted patch
+  costs the feature, not the build) resolves each selected block
+  through a host-built page table — pool slot, resident-window slot,
+  or absent (skipped) — with causality always from the logical block
+  id. The layers' kc/vc are resident windows (`MAYA_MM3_KV_SSD_WIN`,
+  default 8192 positions): graph A writes the new K/V into the window
+  (its cache views wrap by the window) and runs the indexer to its
+  top-k; the host spills evicted window blocks to the store, builds
+  the table, and syncs faulted pages into the shared pool tensors
+  (`MAYA_MM3_KV_SSD_GB`, default 8); graph B runs the paged consumer.
+  `MAYA_MM3_KV_TRACE=<file>` dumps the real selection trace
+  (step,layer,block CSV) for the stage-1 replay harness. v1 limits,
+  deliberate: the expert pool must be off (routed experts resident),
+  and a DSpark verify slice must fit one block inside the window.
+  The full engine builds clean with the paged path compiled in
+  (verified in the built binary); the correctness/speed gates below
+  still require the pack and a live run.
 - **3 — persistent sessions**: serve-level save/resume of the KV store.
+  **CODE DONE 2026-12-07, untested (same pack blocker).**
+  `MAYA_MM3_KV_SSD_SAVE=1` spills and rewrites `session.meta` at slice
+  ends (throttled to once per block of new tokens);
+  `Mm3Metal::save_kv_session()` does the same on demand; a load with
+  `MAYA_MM3_KV_SSD_RESTORE=1` validates the meta against the geometry,
+  marks the leading blocks on-disk, preloads the window tail from the
+  store, and resumes at the saved position. `MAYA_MM3_KV_SSD_DIR`
+  places the store (default `<gguf path>.kvssd/`).
 - **4 — bench + gates**, write-up into the minimax-kernel repo like the
-  previous mm3 work.
+  previous mm3 work. The trace dump (stage 2) + replay harness
+  (stage 1) are the bench's measuring half; the run itself waits on
+  the pack.
 
 ## Blockers / state at start
 

@@ -58,6 +58,10 @@ class Mm3Metal {
     // sit in the set's <stem>-maya-indexers.bin beside the shards, which is read too
     bool load(const std::string& path, int64_t max_ctx, std::string& err);
     void reset();
+    // FlashKV: spill every window block to the SSD store and write the session meta, so a later
+    // load with MAYA_MM3_KV_SSD_RESTORE resumes at the saved position (docs/FLASHKV-DESIGN.md).
+    // False when FlashKV is off or the spill fails.
+    bool save_kv_session(std::string& err);
     // the caches are positional (a token's entries sit at its position and are never read past the
     // current position), so a snapshot is just a position: restoring rewinds to it
     void snapshot_save();

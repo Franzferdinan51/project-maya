@@ -7,6 +7,11 @@
 #include "expert_pool.hpp"
 #include "mm3_dspark.hpp"
 #include "mm3_metal.hpp"
+#include "../mm3/mm3_kvstore.hpp"   // FlashKV's page store and LRU pool (maya::metal::mm3kv is ::mm3kv)
+
+#include <cstdio>
+#include <functional>
+#include <memory>
 
 #include "ggml-backend.h"
 #include "ggml.h"
@@ -83,6 +88,36 @@ struct Mm3Metal::Impl {
                  std::string& err);
     // logits_rows > 1 (with rows_out): the last layer's graph also writes that many rows of
     // logits (the slice's rows, row-major) - a verify window reads them all
+    // FlashKV (MAYA_MM3_KV_SSD, docs/FLASHKV-DESIGN.md): the layers' kc/vc are resident windows
+    // of kv_win positions; every older block lives in the SSD page store and is faulted into the
+    // shared pool tensors kvp_k/kvp_v through the exact-LRU pool. Off unless the env names it.
+    bool kv_ssd = false;
+    bool kv_save = false;                            // MAYA_MM3_KV_SSD_SAVE: spill + meta at slice ends
+    std::string kv_ssd_dir;
+    std::unique_ptr<mm3kv::PageStore> kv_store;
+    std::unique_ptr<mm3kv::PagePool> kv_pool;
+    ggml_tensor* kvp_k = nullptr;   // [head_dim, n_kv, kv_pool_pages * ix_blk] the pool's GPU side, all layers
+    ggml_tensor* kvp_v = nullptr;
+    int64_t kv_win = 0;             // positions in each layer's window (a multiple of ix_blk)
+    int64_t kv_pages_ctx = 0;       // blocks in the whole context (the page table's size)
+    int64_t kv_pool_pages = 0;
+    std::vector<std::vector<int32_t>> kv_win_blk;    // [layer][window block] the logical block held, -1 none
+    std::vector<std::vector<uint8_t>> kv_on_disk;    // [layer][block] the store holds this block's current bytes
+    std::vector<uint64_t> kv_slot_ver;               // pool slot -> the version last synced into kvp_k/kvp_v
+    int64_t kv_restore_pos = 0;                      // a saved session's position, when one was restored
+    int64_t kv_saved_pos = 0;                        // pos covered by the last saved meta
+    std::FILE* kv_trace = nullptr;                   // MAYA_MM3_KV_TRACE: the selection trace (CSV rows)
+    bool kv_spill_wb(int il, int64_t wb, std::string& err);   // one window block of one layer to the store
+    bool kv_spill_all(std::string& err);
+    bool kv_write_meta(int64_t at_pos, std::string& err);
+    void kv_reset_state();
+    void kv_apply_restore();
+    bool run_slice_paged(const int32_t* tok, int T, std::vector<float>& logits, std::string& err,
+                         int logits_rows, std::vector<float>* rows_out,
+                         const std::function<void(ggml_tensor*, ggml_tensor*, int, bool)>& finish,
+                         const std::function<int(int)>& tap_j, std::vector<float>& taps_stage,
+                         bool has_draft);
+
     bool run_slice(const int32_t* tok, int T, std::vector<float>& logits, std::string& err,
                    int logits_rows = 1, std::vector<float>* rows_out = nullptr);
 };

@@ -154,6 +154,7 @@ public:
         if (cur == table_.end()) return nullptr;  // cannot happen: a loading entry is never evicted
         cur->second.state = State::kResident;
         cur->second.from_prefetch = false;
+        cur->second.version = ++version_seq_;
         ++stats_.faults;
         ++stats_.loads;
         touch(cur);
@@ -176,6 +177,7 @@ public:
         auto it = table_.find(page);
         if (it != table_.end() && it->second.state == State::kResident) {
             std::memcpy(slot_ptr(it->second.slot), src, page_bytes());
+            it->second.version = ++version_seq_;
             touch(it);
             return true;
         }
@@ -185,6 +187,7 @@ public:
         e.slot = slot;
         e.state = State::kResident;
         e.from_prefetch = false;
+        e.version = ++version_seq_;
         std::memcpy(slot_ptr(slot), src, page_bytes());
         touch(table_.find(page));
         return true;
@@ -214,6 +217,25 @@ public:
         return it != table_.end() && it->second.state == State::kResident;
     }
 
+    // Introspection for a second consumer of the arena (the engine's GPU-side pool tensors):
+    // which slot holds a resident page, the version of its contents, and the slot's bytes.
+    // A page's version changes whenever its bytes do, so a consumer can sync a slot only when
+    // the version it last saw is stale. slot_data's pointer is valid while the page stays
+    // resident; pin it with acquire() across any use that must not race an eviction.
+    int slot_of(uint64_t page) {
+        std::lock_guard<std::mutex> lk(mu_);
+        auto it = table_.find(page);
+        return it != table_.end() && it->second.state == State::kResident ? it->second.slot : -1;
+    }
+    uint64_t version_of(uint64_t page) {
+        std::lock_guard<std::mutex> lk(mu_);
+        auto it = table_.find(page);
+        return it != table_.end() && it->second.state == State::kResident ? it->second.version : 0;
+    }
+    const uint8_t* slot_data(int slot) const {
+        return arena_.data() + (size_t) slot * page_bytes();
+    }
+
     Stats stats() {
         std::lock_guard<std::mutex> lk(mu_);
         return stats_;
@@ -224,6 +246,7 @@ private:
     struct Entry {
         int slot = -1;
         int pins = 0;
+        uint64_t version = 0;   // bumped on every content change (load, store_page)
         bool from_prefetch = false;
         State state = State::kLoading;
         std::list<uint64_t>::iterator lru_it;
@@ -283,6 +306,7 @@ private:
                         cur->second.slot = slot;
                         cur->second.state = State::kResident;
                         cur->second.from_prefetch = true;
+                        cur->second.version = ++version_seq_;
                         std::memcpy(slot_ptr(slot), buf.data(), page_bytes());
                         touch(cur);
                         ++stats_.loads;
@@ -312,6 +336,7 @@ private:
     bool stop_ = false;
     std::thread worker_;
     Stats stats_;
+    uint64_t version_seq_ = 0;
 };
 
 }  // namespace mm3kv

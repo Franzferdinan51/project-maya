@@ -16,6 +16,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <regex>
 #include <thread>
 
@@ -393,7 +394,28 @@ bool Mm3Metal::Impl::load_weights(std::string& err) {
 }
 
 bool Mm3Metal::Impl::init_state(std::string& err) {
-    ggml_init_params ip{ggml_tensor_overhead() * (size_t) (g.n_layer * 3 + 8 + (use_pool ? 8 : 0)), nullptr, true};
+    // FlashKV (MAYA_MM3_KV_SSD): kc/vc become resident windows and the rest of the KV lives in
+    // the SSD page store (docs/FLASHKV-DESIGN.md). The window is a whole number of indexer
+    // blocks; the store's page is one block of one layer, K half then V half.
+    kv_ssd = std::getenv("MAYA_MM3_KV_SSD") != nullptr;
+    kv_save = std::getenv("MAYA_MM3_KV_SSD_SAVE") != nullptr;
+    if (kv_ssd && use_pool) {
+        err = "FlashKV (MAYA_MM3_KV_SSD) does not combine with the expert pool yet: the paged "
+              "path needs the routed experts resident";
+        return false;
+    }
+    if (kv_ssd) {
+        const char* w = std::getenv("MAYA_MM3_KV_SSD_WIN");
+        kv_win = w ? std::atoll(w) : 8192;
+        kv_win = std::min<int64_t>(kv_win, n_ctx);
+        kv_win = (kv_win / g.ix_blk) * g.ix_blk;
+        if (kv_win < 4 * (int64_t) g.ix_blk) {
+            err = "FlashKV: MAYA_MM3_KV_SSD_WIN must leave at least 4 indexer blocks in the window";
+            return false;
+        }
+        kv_pages_ctx = (n_ctx + g.ix_blk - 1) / g.ix_blk;
+    }
+    ggml_init_params ip{ggml_tensor_overhead() * (size_t) (g.n_layer * 3 + 16 + (use_pool ? 8 : 0)), nullptr, true};
     sctx = ggml_init(ip);
     ls.assign((size_t) g.n_layer, Mm3LayerState{});
     for (int l = 0; l < g.n_layer; ++l) {
@@ -401,8 +423,9 @@ bool Mm3Metal::Impl::init_state(std::string& err) {
         // MAYA_MM3_KV_Q4: Q4_0 caches (~35 KB/token vs ~123 BF16) — the long-context unlock;
         // the insert cpy quantizes, the fused sparse kernel dequantizes as it gathers.
         const ggml_type kv_type = std::getenv("MAYA_MM3_KV_Q4") ? GGML_TYPE_Q4_0 : GGML_TYPE_BF16;
-        s.kc = ggml_new_tensor_3d(sctx, kv_type, g.head_dim, g.n_kv, n_ctx);
-        s.vc = ggml_new_tensor_3d(sctx, kv_type, g.head_dim, g.n_kv, n_ctx);
+        const int64_t rows = kv_ssd ? kv_win : n_ctx;
+        s.kc = ggml_new_tensor_3d(sctx, kv_type, g.head_dim, g.n_kv, rows);
+        s.vc = ggml_new_tensor_3d(sctx, kv_type, g.head_dim, g.n_kv, rows);
         // MAYA_MM3_IKC_Q4: Q4_0 indexer key cache (~15 KB/token vs ~61 BF16) - the scores are a
         // ranking signal, tolerant of quant noise; the insert cpy quantizes, mul_mat reads Q4_0.
         const ggml_type ikc_type = std::getenv("MAYA_MM3_IKC_Q4") ? GGML_TYPE_Q4_0 : GGML_TYPE_BF16;
@@ -416,6 +439,22 @@ bool Mm3Metal::Impl::init_state(std::string& err) {
         c_psh = ggml_new_tensor_2d(sctx, GGML_TYPE_F32, g.n_embd, U);
         c_ptop = ggml_new_tensor_2d(sctx, GGML_TYPE_I32, g.n_expert_used, U);
         c_pwts = ggml_new_tensor_2d(sctx, GGML_TYPE_F32, g.n_expert_used, U);
+    }
+    if (kv_ssd) {
+        // the pool's GPU side: one pair of caches sized to the whole pool, shared by every layer
+        // (layers run one at a time; the host syncs a slot's bytes in before the layer that
+        // reads them). Sized from the first layer's cache geometry - every layer shares it.
+        const ggml_type kv_type = std::getenv("MAYA_MM3_KV_Q4") ? GGML_TYPE_Q4_0 : GGML_TYPE_BF16;
+        const char* gb = std::getenv("MAYA_MM3_KV_SSD_GB");
+        const double pool_gb = gb ? std::atof(gb) : 8.0;
+        const size_t page_bytes = (size_t) g.ix_blk * (ls[0].kc->nb[2] + ls[0].vc->nb[2]);
+        kv_pool_pages = (int64_t) (pool_gb * 1e9 / (double) page_bytes);
+        if (kv_pool_pages < 8) {
+            err = "FlashKV: MAYA_MM3_KV_SSD_GB leaves room for fewer than 8 pages";
+            return false;
+        }
+        kvp_k = ggml_new_tensor_3d(sctx, kv_type, g.head_dim, g.n_kv, kv_pool_pages * g.ix_blk);
+        kvp_v = ggml_new_tensor_3d(sctx, kv_type, g.head_dim, g.n_kv, kv_pool_pages * g.ix_blk);
     }
     c_q = ggml_new_tensor_3d(sctx, GGML_TYPE_F32, g.head_dim, g.n_head, U);
     c_iq = ggml_new_tensor_3d(sctx, GGML_TYPE_BF16, g.ix_dim, g.ix_heads, U);
@@ -432,6 +471,39 @@ bool Mm3Metal::Impl::init_state(std::string& err) {
         std::vector<float> blk((size_t) n_ctx);
         for (int64_t i = 0; i < n_ctx; ++i) blk[(size_t) i] = (float) (i / g.ix_blk);
         ggml_backend_tensor_set(c_blk, blk.data(), 0, blk.size() * sizeof(float));
+    }
+    if (kv_ssd) {
+        // the store and the pool over it, then the host tables. A saved session's meta is read
+        // here; kv_apply_restore (mm3_metal.cpp, after load's reset) does the position restore.
+        const size_t page_bytes = (size_t) g.ix_blk * (ls[0].kc->nb[2] + ls[0].vc->nb[2]);
+        kv_store.reset(new mm3kv::PageStore(kv_ssd_dir + "/kv.bin", page_bytes));
+        if (!kv_store->ok()) {
+            err = "FlashKV: cannot open the KV store at " + kv_ssd_dir + "/kv.bin";
+            return false;
+        }
+        kv_pool.reset(new mm3kv::PagePool(*kv_store, (size_t) kv_pool_pages));
+        kv_win_blk.assign((size_t) g.n_layer, std::vector<int32_t>((size_t) (kv_win / g.ix_blk), -1));
+        kv_on_disk.assign((size_t) g.n_layer, std::vector<uint8_t>((size_t) kv_pages_ctx, 0));
+        kv_slot_ver.assign((size_t) kv_pool_pages, 0);
+        if (std::getenv("MAYA_MM3_KV_SSD_RESTORE")) {
+            std::ifstream meta(kv_ssd_dir + "/session.meta");
+            std::string k;
+            int64_t v = 0;
+            std::unordered_map<std::string, int64_t> mv;
+            while (meta >> k >> v) mv[k] = v;
+            const ggml_type kv_type = std::getenv("MAYA_MM3_KV_Q4") ? GGML_TYPE_Q4_0 : GGML_TYPE_BF16;
+            if (mv["pos"] > 0 && mv["n_ctx"] == n_ctx && mv["blk"] == g.ix_blk &&
+                mv["head_dim"] == g.head_dim && mv["n_kv"] == g.n_kv && mv["kv_type"] == (int64_t) kv_type &&
+                mv["win"] == kv_win)
+                kv_restore_pos = std::min<int64_t>(mv["pos"], n_ctx);
+        }
+        if (const char* tp = std::getenv("MAYA_MM3_KV_TRACE")) {
+            kv_trace = std::fopen(tp, "a");
+            if (!kv_trace) {
+                err = std::string("FlashKV: cannot open the trace file ") + tp;
+                return false;
+            }
+        }
     }
     return true;
 }
