@@ -552,7 +552,16 @@ bool Mm3Metal::Impl::compute(ggml_cgraph* gf,
         err = "cannot allocate the compute graph";
         return false;
     }
-    for (const auto& [t, d] : up) ggml_backend_tensor_set(t, d.data(), 0, d.size());
+    for (const auto& [t, d] : up) {
+        if (!t->buffer) {
+            std::fprintf(stderr, "compute: upload tensor has no buffer: name='%s' type=%d ne=[%lld,%lld,%lld] bytes=%zu\n",
+                         ggml_get_name(t), (int) t->type, (long long) t->ne[0], (long long) t->ne[1],
+                         (long long) t->ne[2], d.size());
+            err = "compute: an upload tensor has no backend buffer (see stderr)";
+            return false;
+        }
+        ggml_backend_tensor_set(t, d.data(), 0, d.size());
+    }
     const auto t1 = std::chrono::steady_clock::now();
     st.host_seconds += std::chrono::duration<double>(t1 - t0).count();
     ++st.graphs;
@@ -1045,6 +1054,9 @@ bool Mm3Metal::Impl::run_slice_paged(const int32_t* tok, int T, std::vector<floa
                 ggml_tensor* sc = b.graph1(il, idt);
                 Builder::SelTop sel = b.select_top(sc);
                 ggml_set_output(sel.top);
+                b.expand(sel.top);   // FlashKV fix 2026-12-08: without the expand, select_top's
+                                     // chain (and its scalar `one` input) never enters the graph,
+                                     // gets no backend buffer, and the upload aborts the process
                 std::vector<std::pair<ggml_tensor*, std::vector<uint8_t>>> up;
                 for (Upload& u : b.uploads) up.push_back({u.t, std::move(u.data)});
                 const bool okc = compute(b.gf, up, err);
