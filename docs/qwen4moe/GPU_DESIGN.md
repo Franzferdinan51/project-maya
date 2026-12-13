@@ -402,7 +402,16 @@ One `q4g_ctx` (`q4g_ctx.cu`; SYCL: `q4s_ctx.cpp`) per device:
 - pinned host memory: two step-record slots and two logits slots (double buffering), and the staging buffers of the
   weight upload;
 - on an integrated GPU (`integrated`, sun): weights are still uploaded into device allocations when they fit;
-  otherwise into `host_mapped` memory, which is the same physical memory there.
+  otherwise into `host_mapped` memory, which is the same physical memory there;
+- hardware capabilities (`q4_gpu_caps`, `src/qwen4moe/q4_gpu_caps.h`): probed once per device and printed at start-up
+  (compute units — SMs on CUDA, CUs on HIP, Xe-cores on SYCL — L2/MALL cache, shared memory, fast mode and scaling
+  state). `MAYA_Q4_GPU_SCALE` (`auto` | `off` | `on`, default `auto`) controls adaptive launch sizing, which derives
+  launch sizes from the device's unit count: `auto` activates it strictly above 80 units and keeps the fixed sizes
+  at 80 units or below, `off` keeps the fixed sizes on every card, `on` forces adaptive sizing on any card. The
+  start-up line ends its scaling state with `scale auto:off` on a card of 80 units or fewer and `scale auto:on` on
+  a larger one (`scale off` / `scale on` when the switch is set). `--repeatable` takes the canonical path in every
+  state. `MAYA_Q4_GPU_N_SM_OVERRIDE=<N>` is a test-only hook that overrides the reported compute-unit count so
+  large-GPU launch paths can be exercised on smaller test cards.
 
 ### 3.3 Weights, read from the GGUF blocks in place
 
@@ -815,6 +824,51 @@ Routed experts, decode (T ≤ 8):
   6.2); `v_j = d_j·w_j`; `moe = (j == 0) ? v_0 : moe + v_j` (slot order, `:1631-1645`); `out = moe + sh[t][r]`
   (`:1680`). Each `d_j` is one canonical dot, so the CPU lane may compute any of them and the sum is the same.
 - Expert pointers come from the tier table (`q4_wdesc::experts`, nullptr = not resident).
+- Fast wide-row decode (`MAYA_Q4_GPU_MOE_WIDE`, default `1` on CUDA and HIP; `0` turns it off): decouples routed-expert
+  gate/up and down dispatch from the shared-memory tile budget so wider quant types (`IQ4_XS`, `IQ4_NL`, `Q5_K`,
+  `Q6_K`, `Q8_0`) run through zero-LDS fast MoE kernels during decode (`T <= 8`). Ignored under `--repeatable`, which
+  always stays on the canonical path.
+- FITQ and shared-kernel switches (`src/qwen4moe/q4_gpu_caps.h`, `q4_dev_backend.cpp`; user-facing table in
+  `docs/qwen4moe/FITQ.md`, "Switches"). None of them is active under `--repeatable`:
+  - `MAYA_Q4_GPU_FITQ_FAST` (default `1`; `0`: FITQ weights through the canonical FP32 products instead of the A8
+    dp4a / FP16 tensor-core path; `DENSE8` and `KERNELS2` stay as they are);
+  - `MAYA_Q4_GPU_KERNELS2` (`auto` | `on` | `off`, default `auto` = on for FITQ, off for GGUF, which so stays
+    bit-identical to v1.2.8): the rebuilt shared kernels (BF16 decode GEMV and prompt GEMM, HC mix, attention, the
+    draft head's vocabulary prefix); their rounding can differ in the last bits from the canonical kernels;
+  - `MAYA_Q4_GPU_DENSE8` (`auto` | `on` | `off`, default `auto` = on for FITQ, off for GGUF): raw 2-D BF16 matrices
+    (not the token embedding or the output heads) converted at load to 8-bit group-128 rows (`T_I8G128`), half the
+    VRAM, slightly different arithmetic;
+  - `MAYA_Q4_GPU_DRAFT_VOCAB` (`auto` | `off` | `N`, default `auto`): the MTP draft head scores an adaptive prefix of
+    the vocabulary (slab-aligned to 128, widened on a miss), only with `KERNELS2` on; drafts are verified, so the
+    tokens do not change;
+  - `MAYA_Q4_GPU_EXPERT_SWAP` (`auto` | `on` | `off`, default `auto` = on, GGUF included): routed experts placed by
+    use (`q4_dev_tiers.h`), the counts kept as `expert-profile-<quant>.bin` beside the calibration store; same bits
+    (lane parity B);
+  - `MAYA_Q4_GPU_RAM_EXPERTS` (`auto` | `cpu` | `gpu`, default `auto`): RAM-held FITQ experts read by the device or
+    computed by the host, measured once and kept in the calibration store; same bits;
+  - `MAYA_Q4_FITQ_IMMA` and `MAYA_Q4_DENSE8_IMMA` (`auto` | `on` | `off`, default `auto`; the second follows the first
+    when unset): INT8 IMMA tensor-core products on CUDA compute capability 8.0 and newer, bit-identical to the dp4a
+    path, behind a per-device start-up self-check that falls back to dp4a when it fails;
+  - `MAYA_Q4_SM75_TC` (`auto` | `on` | `off`, default `auto`): on compute capability 7.5 (m16n8k8 `mma.sync`), the
+    chunked DeltaNet WY kernels and the QSA score kernel of that generation, behind a self-check against the general
+    path at the first FITQ load (`gpu/q4k_sm75_tc_check.h`); a failed check, or a temporary allocation failure during
+    it, keeps the general path (start line `hmma1688:fallback`); a GGUF load runs no check and keeps the general path.
+    On 7.5 the FITQ prompt products and the dense prompt products have no variant of their own: the V100 kernels are
+    built for [7.0, 7.5) only, so 7.5 takes the general kernels;
+  - `MAYA_Q4_GPU_EXPERT_LEND` (`auto` | `on` | `off`, default `auto` = on for FITQ, off for GGUF; only with placement
+    by use): the prompt chunks' scratch while short steps run, and the KV pages no sequence holds, lent to the tiers as
+    blocks for staged experts, taken back before a step that needs them; with it, a FITQ model's prompt chunk comes
+    from the sizes (`chunk_from_sizes`) unless `--prefill-chunk` or `MAYA_Q4_GPU_UBATCH` sets it. Same bits;
+    `MAYA_Q4_GPU_EXPERT_LEND_CHECK=1` compares every staged expert with its RAM copy after each step;
+  - `MAYA_Q4_GPU_KV_RAM` (unset: automatic; `1`: always; `0`: never; GGUF and FITQ, one card and the layer split): the
+    KV pages in pinned RAM. Automatic: only from a 64K context, and then only when the device's fixed weights do not
+    fit beside them or when `q4_kv_to_ram` (`q4_dev_tiers.h`) finds that the experts they would displace cost more bus
+    traffic a token of a prompt chunk than the pages (`kv / sequences / chunk`), and the pin budget holds them. The
+    experts' cost follows the forward's own path (`q4_dev_forward_tables_batched`): read once a chunk through their
+    tables (FITQ today: `displaced / chunk`), or once a pick on the per-slot path (GGUF today:
+    `displaced · k / n_expert`), so in practice a FITQ model keeps its pages in VRAM and a GGUF model moves them where
+    it did before.
+    The full list of switches: `docs/qwen4moe/SWITCHES.md`.
 
 Routed experts, prefill (T > 8): `q4k_moe_count` (integer atomics into `counts`), `q4k_moe_scan<NT = 256>` (one
 work-group: the exclusive prefix sum of `counts` over the experts, and the tile list), `q4k_moe_fill` (slot
@@ -1138,6 +1192,23 @@ Cell c of the sequence in slot s: `page = page_tab[s·max_pages + c / page_cells
 `pages + page·page_bytes + k_off + ((c % page_cells)·nkv + h)·q4::row_bytes(kv_type, hd)`; pool p (cells `p·kp` to
 `p·kp + kp − 1`) has its pooled key at `pages + page·page_bytes + kp_off + (p % (page_cells/kp))·q4::row_bytes(kv_type,
 idim)`, with `page` the page of its cells.
+
+### 4.15 Refusal direction (`q4_dev_ops::steer`, `gpu/q4k_elem.h` `q4k_steer`)
+
+`--ablate` (q4_steer.h, docs/SETTINGS.md) on the device: `set_steer` uploads the table's unit rows `[n_layer][E]`
+once; an append with `append_options::ablate` projects them out of the trunk's two residual writes of every layer
+whose scale is not 0, in `B_BLK` right after the attention / GDN block and right after the MoE block, before the
+combine reads them (`q4_dev_forward.cpp` `ablate_write`), as `q4_ref.cpp` does. `q4a_steer` (gpu/q4a_norm.h): one
+16-group per row (NT = 64), `d` = the canonical dot of the row with the direction (5.3, `q4_dot16`), then
+`y = y - (s * d) * dir`, two roundings, in place; the CPU twin is `q4t::steer_twin` (tests/qwen4moe/q4t_steer.h).
+The dot depends on E only, so a prompt chunk, a decode step and a verify window give a row the same bits. The MTP
+block never projects (it only drafts; the projecting trunk verifies). Off (no table, a request without `ablate`,
+or scale 0) queues exactly the kernels of a build without it. A captured decode graph (6.3) is keyed on the setting,
+and `set_steer` / `clear_steer` drop every graph (they hold the rows and scales as launch arguments).
+`MAYA_ABLATE_CAPTURE` (tools/ablate_fit.py, `q4_ablate_capture.h`) makes an ablating step eager and reads the plain
+writes (or, with `MAYA_ABLATE_CAPTURE_MODE=res`, the streams' mean of the residual each mixer reads) out to the host
+instead of projecting. `--parallel` conversations carry their own setting (`step_input::ablate`). Tests:
+tests/qwen4moe/gpu/test_steer_dev.cpp (emulation, SYCL twin), tests/qwen4moe/gpu_real/q4_real_steer.cpp (a card).
 
 ## 5. Portability
 

@@ -796,7 +796,7 @@ bool rid_field(const std::string & line, size_t b, size_t, int64_t & rid) {
         while (q < e && !is_space(line[q])) {
             ++q;
         }
-        if (word >= 1 && q - p > 4 && line.compare(p, 4, "rid=") == 0) {
+        if (word >= 1 && q - p >= 4 && line.compare(p, 4, "rid=") == 0) {
             const char * v0 = line.data() + p + 4;
             const char * v1 = line.data() + q;
             if (v0 == v1) {
@@ -940,11 +940,15 @@ std::vector<std::string> serve_info_lines(const backend & be, const serve_option
                        token_safe(engine_version()).c_str(), token_safe(opt.arch).c_str(),
                        (long long) context_of(be, opt), token_safe(opt.kv).c_str(), std::max(1, bi.n_threads),
                        token_safe(bi.name).c_str()));
+    const bool        par_no_draft = opt.parallel > 1;
+    const std::string spec_str     = par_no_draft ? std::string("none") : token_safe(opt.spec);
+    const bool        mtp_on       = !par_no_draft && opt.mtp;
+    const bool        lookup_on    = !par_no_draft && opt.draft.lookup;
     std::string l = strf("INFO experts=%llu expert_slots=%llu ram_slots=%llu vision=%s spec=%s mtp=%d lookup=%d "
                          "logit_bias=1 starts=1 think_soft=1",
                          (unsigned long long) bi.experts_total, (unsigned long long) bi.experts_vram,
                          (unsigned long long) bi.experts_ram, opt.vision_proj ? "qwen4moe" : "none",
-                         token_safe(opt.spec).c_str(), opt.mtp ? 1 : 0, opt.draft.lookup ? 1 : 0);
+                         spec_str.c_str(), mtp_on ? 1 : 0, lookup_on ? 1 : 0);
     if (opt.vision_proj) {
         // what the server needs to write a picture's tokens and its pixels' size (3.3, serve/qwen4moe_vision.py)
         l += strf(" vision_patch=%d vision_merge=%d vision_min_pixels=%d vision_max_pixels=%d", opt.vision_patch,
@@ -954,7 +958,7 @@ std::vector<std::string> serve_info_lines(const backend & be, const serve_option
                       opt.image_end);
         }
     }
-    if (opt.mtp || opt.draft.lookup) {
+    if (mtp_on || lookup_on) {
         l += strf(" spec_min_p=%s", num(opt.draft.min_p, 3).c_str());
     }
     if (opt.logprobs_max > 0) {
@@ -1366,6 +1370,7 @@ struct serve_session::impl {
         std::vector<int64_t>                    snap_at;     // cv.prepare's points for this prompt
         prompt_plan                             plan;        // its pieces (a picture's rows among the text's tokens)
         std::string                             picture_sig; // the pictures its state was read with
+        bool             cvec_on = false, ablate_on = false;  // its request's steering (the single path's rule)
         int32_t          pending = -1;      // the token written, not yet appended (the batched step)
         bool             fresh   = false;   // logits holds the row to pick from
         uint64_t         used    = 0;       // when this slot was last used
@@ -1374,9 +1379,9 @@ struct serve_session::impl {
     std::vector<std::unique_ptr<mslot>> slots;
     uint64_t                            use_clock = 0;
 
-    // the watchdog (1.6): the last progress (steady-clock ns), the request it watches (0: none), writes under way
+    // the watchdog (1.6): the last progress (steady-clock ns), the request it watches (< 0: none), writes under way
     std::atomic<int64_t>    wd_last{0};
-    std::atomic<int64_t>    wd_req{0};
+    std::atomic<int64_t>    wd_req{-1};
     std::atomic<int>        wd_writing{0};
     std::mutex              wd_m;
     std::condition_variable wd_cv;
@@ -1481,7 +1486,7 @@ struct serve_session::impl {
         while (!wd_stop) {
             wd_cv.wait_for(lk, nap);
             const int64_t r = wd_req.load();
-            if (wd_stop || r == 0 || wd_writing.load() > 0) {
+            if (wd_stop || r < 0 || wd_writing.load() > 0) {
                 continue;
             }
             const int64_t quiet = now_ns() - wd_last.load();
@@ -1492,7 +1497,7 @@ struct serve_session::impl {
                                           "(a hang, issue #29) - the engine ends (exit 4)", (long long) r,
                                           (double) quiet / 1e9);
             if (opt.on_hang) {
-                wd_req.store(0);  // once per request
+                wd_req.store(-1);  // once per request
                 opt.on_hang(line);
                 continue;
             }
@@ -1775,7 +1780,7 @@ struct serve_session::impl {
                 p.wd_last.store(now_ns());
                 p.wd_req.store(i);
             }
-            ~watch() { p.wd_req.store(0); }
+            ~watch() { p.wd_req.store(-1); }
         } watching(*this, idx);
         gen_req &             r  = req;
         std::string           why = parse_gen(line, n_vocab, opt.logprobs_max, opt.draft, fields, r);
@@ -1938,9 +1943,11 @@ struct serve_session::impl {
                         return stopped_by != halt::none || out_broken ? 1 : 0;
                     };
                     ds.wrap = [&]() { return soft_close || ch->wrap_at.load() == idx; };
-                    ds.shape = [&](const float * row) -> const float * {
-                        return st_on ? starts_mask(r, row) : row;
-                    };
+                    if (st_on) {
+                        ds.shape = [&](const float * row) -> const float * {
+                            return st_on ? starts_mask(r, row) : row;
+                        };
+                    }
                     ds.wrote = [&](int32_t tok) {
                         ++think_written;
                         if (tok == r.think_end || (r.think_also >= 0 && tok == r.think_also)) {
@@ -2231,6 +2238,8 @@ struct serve_session::impl {
             return;
         }
         if (!s.prepared) {
+            // the steering setting the conversation is read with: a change starts it over (as in the single path)
+            s.cv->set_steer((s.cvec_on ? 1u : 0u) | (s.ablate_on ? 2u : 0u));
             // (a prompt whose pictures are not the ones its state was read with starts over, as in the single path)
             const bool other = s.plan.has_pictures() && s.plan.signature != s.picture_sig;
             s.reused   = s.cv->prepare(s.r.ids, s.r.marks, s.snap_at, opt.no_reuse || s.r.cold || other);
@@ -2256,6 +2265,8 @@ struct serve_session::impl {
         ao.logits     = logits_mode::last;
         ao.logits_out = &s.logits;
         ao.chunk      = chunk;
+        ao.cvec       = s.cvec_on;
+        ao.ablate     = s.ablate_on;
         const int64_t skip = off - pc->at;
         seq_input     pin;
         pin.n = chunk;
@@ -2382,11 +2393,14 @@ struct serve_session::impl {
                 si.seq        = s.cv->seq();
                 si.token      = s.pending;
                 si.logits_out = &s.logits;
+                si.cvec       = s.cvec_on;  // each conversation with its own setting (a batch may mix them)
+                si.ablate     = s.ablate_on;
                 items.push_back(si);
                 owners.push_back(&s);
             }
         }
         if (!items.empty()) {
+            wd_req.store(owners[0]->rid);
             std::string why;
             try {
                 be.step_batch(items);
@@ -2426,7 +2440,7 @@ struct serve_session::impl {
             any = any || sp->rid >= 0;
         }
         if (!any) {
-            wd_req.store(0);
+            wd_req.store(-1);
         }
     }
 
@@ -2435,12 +2449,26 @@ struct serve_session::impl {
         std::vector<field> fs;
         std::string        why = parse_gen(line, n_vocab, opt.logprobs_max, opt.draft, fs, tmp);
         if (rid < 0) {
-            // (no rid: no request to end; the engine says so as an engine-wide line, 3.4)
-            emit("ERR this engine runs several conversations: GEN needs rid=<id>\n");
+            // (no valid numeric rid: no request to end; the engine says so as an engine-wide line, 3.4, and logs it)
+            std::string bad_rid;
+            for (size_t i = 1; i < fs.size(); ++i) {
+                if (fs[i].e - fs[i].b >= 4 && std::string(fs[i].b, fs[i].b + 4) == "rid=") {
+                    bad_rid = fs[i].str().substr(0, 40);
+                    break;
+                }
+            }
+            std::string msg = "this engine runs several conversations: GEN needs rid=<id>";
+            if (!bad_rid.empty()) {
+                msg += " (a whole number, 0 up; got '" + one_line(bad_rid) + "')";
+            }
+            say("qwen4moe serve: refused a request: " + msg);
+            emit("ERR " + msg + "\n");
             return;
         }
         if (slot_of(rid) != nullptr) {
-            emit(strf("ERR %lld request %lld is already running\n", (long long) rid, (long long) rid));
+            const std::string msg = strf("request %lld is already running", (long long) rid);
+            say("qwen4moe serve: refused a request: " + msg);
+            emit(strf("ERR %lld %s\n", (long long) rid, msg.c_str()));
             return;
         }
         mslot * sp = slot_for(tmp.ids);
@@ -2516,6 +2544,10 @@ struct serve_session::impl {
         s.think_open = s.r.think_end >= 0;
         s.st_written.clear();
         s.st_on = !s.r.starts.empty();
+        // steering (PARITY.md rows control-vectors, ablation), the single path's rule: a loaded vector or direction is
+        // on by the request's key, the direction's absent key by --ablate-default
+        s.cvec_on   = opt.cvec_loaded && s.r.cvec;
+        s.ablate_on = opt.ablate_loaded && (s.r.has_ablate ? s.r.ablate : opt.ablate_default);
         s.snap_at.clear();
         s.pending = -1;
         s.fresh   = false;

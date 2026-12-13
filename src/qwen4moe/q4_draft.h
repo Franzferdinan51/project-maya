@@ -78,7 +78,7 @@ constexpr int32_t SPEC_MAX      = 16;  // the largest window: the pending token 
 struct draft_params {
     bool    mtp          = false;  // the MTP head drafts (needs backend_info::mtp)
     bool    lookup       = false;  // the prompt lookup drafts (GEN suffix_draft)
-    int32_t window       = 8;      // GEN spec: inputs a round checks, 1..16 (1: no drafts)
+    int32_t window       = 4;      // GEN spec: inputs a round checks, 1..16 (1: no drafts; default 4 keeps tc<=4)
     int32_t n_min        = 0;      // GEN spec_n_min: drafts offered whatever their confidence, 0..15
     float   min_p        = 0.5f;   // GEN spec_min_p: the confidence floor of one draft, 0..1
     float   cum          = 0.0f;   // GEN spec_cum: the cumulative floor, 0..1 (0: off)
@@ -279,6 +279,15 @@ class spec_decoder {
 
   private:
     bool   consume(const float * row, int64_t at);
+    bool   consume_argmax(int32_t tok, int64_t at);
+    void   finish_argmax(const std::vector<int32_t> & ids);
+    // The verify step from each row's top list (sampler::sample_top): the backend copied top_need() entries a row
+    // instead of the rows. Only for a request the plain draw serves (no LP row, no start mask, point-mass drafts).
+    bool   consume_top(const top_logit * t, int64_t at);
+    void   finish_top(const std::vector<top_logit> & t);
+    // finish_argmax's and finish_top's round: `got` rows, step(r, at) writes row r's token and says whether to go on
+    template <class F>
+    void   finish_known(size_t got, const char * what, F && step);
     // The rest of a decode step, its token already chosen (sampled, forced, a draft kept, or a residual's draw):
     // the history, the T / LP / STAT lines, the end set and the halt. `lp_done`: lp_ already holds the token's row.
     bool   write_token(const float * row, int64_t at, int32_t tok, bool lp_done);
@@ -326,6 +335,8 @@ class spec_decoder {
     uint64_t                        stat_rounds0_ = 0;
     double                          stat_draft0_ = 0.0, stat_verify0_ = 0.0;
     std::vector<float>              rows_;
+    std::vector<int32_t>            argmax_rows_;
+    std::vector<top_logit>          tops_;
     std::chrono::steady_clock::time_point t0_;
 };
 
