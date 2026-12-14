@@ -583,7 +583,8 @@ def family_of(cfg: dict) -> str:
     if inst.get("family") == "qwen" or "--ple-gguf" in args[:-1]:
         return "qwen"
     return "deepseek" if inst.get("family") == "deepseek" or "--pack" in args[:-1] or \
-        exe.startswith(("maya-ds4", "strata-ds4")) else "glm"   # (the engine's name before v1.1.16)
+        exe.startswith(("maya-ds4", "strata-ds4", "strata-dsv41")) else "glm"   # (the engine's name before
+        #  v1.1.16; strata-dsv41, the Strata engine for DeepSeek-V4.1-Flash, names its pack with --pack too)
 
 
 def config_key(cfg: dict) -> str | None:

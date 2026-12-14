@@ -206,6 +206,42 @@ def _ik2_strata_images(cfg: dict) -> bool:
     return _ik2_strata(cfg) and flag(cfg.get("args") or [], "--vision") is not None
 
 
+def _ds41_strata(cfg: dict) -> bool:
+    """DeepSeek-V4.1-Flash on the Strata shape engine (strata-dsv41, its --help: "maya-ds4"): a real engine program
+    in maya-ds4's place, reading the same maya-ds4 pack.  Its --dspark (on|off|none|auto) and --vision (on|off) are
+    mode switches, not file paths: whether a drafter or a vision tower can be switched on is the pack's, not the
+    current mode's."""
+    return Path(str(cfg.get("exe", ""))).name.startswith("strata-dsv41")
+
+
+def _ds41_strata_images(cfg: dict) -> bool:
+    """Pictures currently on for strata-dsv41: its --vision mode is present and not off/none (absent or off: text
+    only).  Whether the pack holds a tower at all is ds4_has_vision(cfg) - choices(), not this."""
+    v = flag(cfg.get("args") or [], "--vision")
+    return _ds41_strata(cfg) and v is not None and str(v) not in ("off", "none")
+
+
+def _ds41_strata_has_drafter(cfg: dict) -> bool:
+    """The pack holds a DSpark drafter for strata-dsv41: ds4.txt's dspark_block_size > 0 (written by
+    tools/ds4/pack_gguf.py from the GGUF's dspark metadata; 0 = none packed), and/or a `t dspark.` tensors.txt line
+    (a drafter_pack.py drafter).  The current --dspark mode says nothing about this."""
+    pack = pack_of(cfg)
+    if pack is None:
+        return False
+    try:
+        for line in (pack / "ds4.txt").read_text(encoding="utf-8", errors="replace").splitlines():
+            k, _, v = line.strip().partition(" ")
+            if k == "dspark_block_size" and _int(v.split()[0] if v.split() else v, 0) > 0:
+                return True
+    except (OSError, IndexError):
+        pass
+    try:
+        return any(line.startswith("t dspark.")
+                   for line in (pack / "tensors.txt").read_text(encoding="utf-8", errors="replace").splitlines())
+    except OSError:
+        return False
+
+
 def gpus_of(cfg: dict) -> list:
     g = cfg.get("gpu")
     if isinstance(g, list):
@@ -680,6 +716,9 @@ def _choices(cfg: dict) -> dict:
         return {"draft": ["dspark", "none"] if mm3_pack_has(cfg, "dspark.num_hidden_layers") else ["none"],
                 "images": mm3_pack_has(cfg, "vision.hidden_size")}
     if family(cfg) == "deepseek":
+        if _ds41_strata(cfg):                           # (the Strata engine: --dspark/--vision are mode switches -
+            return {"draft": ["dspark", "none"] if _ds41_strata_has_drafter(cfg) else ["none"],
+                    "images": ds4_has_vision(cfg)}             #  availability is the pack's drafter/tower, not the mode)
         return {"draft": ["dspark", "none"] if ds4_has_drafter(cfg) else ["none"],
                 "images": ds4_has_vision(cfg) or "--vision" not in (cfg.get("args") or [])}
     if family(cfg) == "hy4":                           # (images: the pack's mmproj file)
@@ -804,9 +843,15 @@ def settings_of(cfg: dict) -> dict:
         return out
     if family(cfg) == "deepseek":
         dspark = flag(args, "--dspark")
-        out.update(images=flag(args, "--vision") != "off",
-                   reserve_mib=_int(flag(args, "--reserve-mib")), parallel=_int(flag(args, "--parallel"), 1),
-                   draft="none" if dspark == "none" or (dspark is None and not ds4_has_drafter(cfg)) else "dspark",
+        strata = _ds41_strata(cfg)
+        # (the Strata engine's own flags: drafting is its --dspark mode (auto/on: dspark, none/off/absent: none),
+        #  pictures its --vision mode (present and not off/none: on); its maya-ds4 keys below keep the page's shape
+        #  and are not written back for it - apply() leaves them untouched there)
+        out.update(images=_ds41_strata_images(cfg) if strata else flag(args, "--vision") != "off",
+                   reserve_mib=_int(flag(args, "--reserve-mib")),
+                   parallel=_int(flag(args, "--parallel"), _int(cfg.get("parallel"), 1) if strata else 1),
+                   draft=("dspark" if dspark in ("auto", "on") else "none") if strata else
+                   "none" if dspark == "none" or (dspark is None and not ds4_has_drafter(cfg)) else "dspark",
                    tp=_int(flag(args, "--tp"), 2), mmap=flag(args, "--mmap-experts", "auto"),   # (2: the engine's own)
                    prefill_chunk=_int(flag(args, "--prefill-chunk")), cpu_threads=_int(flag(args, "--cpu-threads")),
                    # (--suffix-draft: the prompt lookup's shortest match, 3 by the engine; 0 off)
@@ -951,9 +996,11 @@ def apply(cfg: dict, settings: dict) -> dict:
 
     gpus = s.get("gpus")
     # (at least one, but maya-qwen4moe on a PC with no GPU its build takes: the setup writes gpu: [] for that config -
-    #  its empty pick stays empty, and a page save may set the GPUs a build that carries their backend will use)
+    #  its empty pick stays empty, and a page save may set the GPUs a build that carries their backend will use; a
+    #  strata-dsv41 config names no GPUs either - its Metal engine takes the machine's, so its empty pick stays empty)
     if not isinstance(gpus, list) or not all(isinstance(g, int) and not isinstance(g, bool) and 0 <= g < 64
-                                             for g in gpus) or (not gpus and (fam != "qwen4moe" or gpus_of(cfg))):
+                                             for g in gpus) or (not gpus and not _ds41_strata(cfg) and
+                                                                (fam != "qwen4moe" or gpus_of(cfg))):
         raise ValueError("GPUs: pick at least one")
     if gpus != gpus_of(cfg):
         out["gpu"] = sorted(set(gpus))
@@ -1218,6 +1265,24 @@ def apply(cfg: dict, settings: dict) -> dict:
             args = set_flag(args, name, f"{v:g}") if v is not None else drop_flag(args, name)
         ch = _num(s, "prefill_chunk", 16, 65536, "Prompt chunk")
         args = set_flag(args, "--chunk", ch) if ch is not None else drop_flag(args, "--chunk")
+    elif ds4 and _ds41_strata(cfg):
+        # (strata-dsv41: only its own flags are written - --max-context above, --parallel where it changes, and its
+        #  --dspark/--vision mode switches where they change: dspark writes --dspark auto (use the pack's drafter),
+        #  none writes --dspark none; images writes --vision on/off - choices() already gated both on the pack holding
+        #  the drafter/tower.  maya-ds4's --tp, --mmap-experts, --reserve-mib, --prefill-chunk, --cpu-threads,
+        #  --suffix-draft and --dspark-conf are never written: this engine would refuse them, so a save from the
+        #  Models page leaves the rest of its command untouched, as with strata-inkling above)
+        par = _num(s, "parallel", 1, 8, "Answers at once", none_ok=False)
+        args = set_flag(args, "--parallel", par) if par > 1 or "--parallel" in args else args
+        if s.get("draft") not in can["draft"]:
+            raise ValueError("Drafting: this pack has no DSpark drafter" if s.get("draft") == "dspark"
+                             else "Drafting: DSpark or none")
+        if s["draft"] != ("dspark" if flag(args, "--dspark") in ("auto", "on") else "none"):
+            args = set_flag(args, "--dspark", "auto" if s["draft"] == "dspark" else "none")
+        if s.get("images") and not can["images"]:
+            raise ValueError("Images: this pack has no vision tower")
+        if bool(s.get("images")) != _ds41_strata_images(cfg):
+            args = set_flag(args, "--vision", "on" if s.get("images") else "off")
     elif ds4:
         # (maya-ds4 --parallel: n conversations at once - each its own context's caches in VRAM; written where it changes)
         par = _num(s, "parallel", 1, 8, "Answers at once", none_ok=False)

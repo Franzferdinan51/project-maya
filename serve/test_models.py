@@ -484,6 +484,77 @@ class Settings(unittest.TestCase):
         self.assertEqual(m["settings"]["images"], True)
         self.assertEqual(m["settings"]["draft"], "dspark")
 
+    def ds41_strata_cfg(self, drafter=False, has_vision=False, dspark="none", vision_flag="off", **extra) -> Path:
+        """DeepSeek-V4.1-Flash on the Strata engine (strata-dsv41), as it is served standalone: its maya-ds4 pack
+        (ds4.txt, tensors.txt with no MTP lines, tokenizer/), --dspark/--vision mode switches in its arguments.
+        The pack holds a drafter where asked (dspark_block_size 5 and a `t dspark.` tensors line; else 0, as the real
+        IQ1_M pack) and a vision tower where asked (a vision.num_hidden_layers line)."""
+        pack = self.d / "maya-ds4"
+        (pack / "tokenizer").mkdir(parents=True, exist_ok=True)
+        (pack / "ds4.txt").write_text("max_position_embeddings 1048576\n"
+                                      + ("dspark_block_size 5\n" if drafter else "dspark_block_size 0\n")
+                                      + ("vision.num_hidden_layers 24\n" if has_vision else ""))
+        (pack / "tensors.txt").write_text("t blk.0.x\n" + ("t dspark.0.w\n" if drafter else ""))
+        (pack / "engram.bin").write_bytes(b"x" * 100)
+        args = ["--pack", str(pack), "--max-context", "8192", "--eos", "1", "--vision", vision_flag,
+                "--dspark", dspark]
+        cfg = {"exe": "/b/strata-dsv41", "args": args, "cwd": "/somewhere/strata-niko",
+               "tokenizer": str(pack / "tokenizer"), "model_name": "deepseek-v4.1-flash-1214-iq1m",
+               "arch": "deepseek41", "backend": "metal", "parallel": 1, **extra}
+        p = self.d / "maya-deepseek-v4.1-flash-1214-iq1m.json"
+        p.write_text(json.dumps(cfg))
+        return p
+
+    def test_ds41_strata_engine_read_and_written_with_its_own_flags(self):
+        """DeepSeek-V4.1-Flash on the Strata engine: the deepseek family by its exe name alone (strata-dsv41, no
+        --pack needed to classify it); its settings are the engine's own flags - Drafting its --dspark, Images
+        its --vision - and a save that changes nothing changes nothing (no maya-ds4 flags injected)."""
+        path = self.ds41_strata_cfg()
+        cfg = M.read(path)
+        self.assertEqual(M.family(cfg), "deepseek")
+        no_pack = dict(cfg, args=M.drop_flag(cfg["args"], "--pack"))
+        self.assertEqual(M.family(no_pack), "deepseek")          # (the exe name alone classifies it)
+        self.assertEqual(M.choices(cfg), {"draft": ["none"], "images": False, "ablate": M.choices(cfg)["ablate"]})
+        self.assertEqual(M.settings_of(cfg)["context"], 8192)
+        self.assertEqual(M.settings_of(cfg)["draft"], "none")
+        self.assertIs(M.settings_of(cfg)["images"], False)
+        # (availability is the pack's, not the mode's: a pack holding a drafter (dspark_block_size 5, a `t dspark.`
+        #  tensors line) offers dspark whatever --dspark says now; the mode alone decides what settings read)
+        drafted = M.read(self.ds41_strata_cfg(drafter=True, dspark="auto"))
+        self.assertEqual(M.choices(drafted)["draft"], ["dspark", "none"])
+        self.assertEqual(M.settings_of(drafted)["draft"], "dspark")
+        self.assertEqual(M.settings_of(dict(drafted, args=M.set_flag(drafted["args"], "--dspark", "on")))["draft"],
+                         "dspark")
+        self.assertEqual(M.apply(drafted, M.settings_of(drafted)), drafted)
+        off_d = dict(drafted, args=M.set_flag(drafted["args"], "--dspark", "none"))
+        self.assertEqual(M.choices(off_d)["draft"], ["dspark", "none"])   # (still offered: the pack holds it)
+        self.assertEqual(M.settings_of(off_d)["draft"], "none")
+        self.assertEqual(M.flag(M.apply(off_d, {"draft": "dspark"})["args"], "--dspark"), "auto")
+        self.assertEqual(M.flag(M.apply(drafted, {"draft": "none"})["args"], "--dspark"), "none")
+        # (vision likewise: the pack's tower makes images offerable, the --vision mode is what settings read)
+        vcfg = M.read(self.ds41_strata_cfg(has_vision=True))   # (--vision off, as the helper writes it)
+        self.assertTrue(M.choices(vcfg)["images"])
+        self.assertIs(M.settings_of(vcfg)["images"], False)
+        self.assertEqual(M.flag(M.apply(vcfg, {"images": True})["args"], "--vision"), "on")
+        von = dict(vcfg, args=M.set_flag(vcfg["args"], "--vision", "on"))
+        self.assertIs(M.settings_of(von)["images"], True)
+        self.assertEqual(M.flag(M.apply(von, {"images": False})["args"], "--vision"), "off")
+        # (a save that changes nothing changes nothing - and injects no maya-ds4 flags)
+        self.assertEqual(M.apply(cfg, {}), cfg)
+        self.assertEqual(M.apply(cfg, M.settings_of(cfg)), cfg)
+        for f in ("--mmap-experts", "--dspark-conf", "--suffix-draft", "--reserve-mib", "--prefill-chunk",
+                  "--cpu-threads", "--tp"):
+            self.assertNotIn(f, M.apply(cfg, {})["args"])
+        # (a changed context writes only --max-context)
+        new = M.apply(cfg, {"context": 32768})
+        self.assertEqual(new["args"], M.set_flag(cfg["args"], "--max-context", 32768))
+        self.assertEqual(M.settings_of(new)["context"], 32768)
+        m = M.describe(path, None)
+        self.assertEqual((m["family"], m["model"], m["ok"]), ("deepseek", "deepseek-v4.1-flash-1214-iq1m", True))
+        self.assertEqual(m["settings"]["context"], 8192)
+        self.assertEqual(m["settings"]["draft"], "none")
+        self.assertIs(m["settings"]["images"], False)
+
     def test_ik2_images_on_and_off(self):
         """The setup's "vision" entry (maya-vision and the mmproj, no text model): Images off keeps it as "vision_off",
         on puts it back; the engine's arguments are the same either way (the plan holds no room for pictures)."""
