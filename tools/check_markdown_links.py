@@ -16,6 +16,7 @@ from __future__ import annotations
 import argparse
 import os
 import re
+import urllib.parse
 import sys
 
 SKIP_DIRS = {".git", "ref", "third_party", "node_modules", "build"}
@@ -53,9 +54,12 @@ def check(root: str) -> list[tuple[str, str, str]]:
         text = open(path, encoding="utf-8", errors="replace").read()
         for m in re.finditer(r"\]\(([^)\s]+)", text):
             target = m.group(1)
+            if target.startswith("<") and target.endswith(">"):
+                target = target[1:-1]           # (an angle-bracket destination, which may hold spaces)
             if target.startswith(("http://", "https://", "mailto:", "#")):
                 continue
             rel, _, frag = target.partition("#")
+            rel, frag = urllib.parse.unquote(rel), urllib.parse.unquote(frag)
             if not rel:
                 continue
             resolved = os.path.normpath(os.path.join(os.path.dirname(path), rel))

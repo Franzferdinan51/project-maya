@@ -14961,8 +14961,12 @@ def ask_admin() -> None:
     os.environ["MAYA_ELEVATED"] = "1"          # (the child inherits it: it never asks again)
     print("Asking Windows to restart Maya as administrator (the UAC prompt): the GPU limits and the drive "
           "temperatures need it...", flush=True)
-    rc = ctypes.windll.shell32.ShellExecuteW(None, "runas", sys.executable, params, str(HERE), 1)
-    if int(rc) <= 32:                           # (declined, or no UAC to ask: carry on without the rights)
+    shell32 = ctypes.windll.shell32
+    shell32.ShellExecuteW.restype = ctypes.c_void_p   # (HINSTANCE-sized: the documented success test is an
+    shell32.ShellExecuteW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p, ctypes.c_wchar_p, ctypes.c_wchar_p,
+                                      ctypes.c_wchar_p, ctypes.c_int]   #  INT_PTR > 32, never a truncated c_int)
+    rc = shell32.ShellExecuteW(None, "runas", sys.executable, params, str(HERE), 1)
+    if not rc or int(rc) <= 32:                 # (declined, or no UAC to ask: carry on without the rights)
         del os.environ["MAYA_ELEVATED"]
         print("Not restarted as administrator - carrying on without it (the GPU limits' sets and the NVMe "
               "temperatures will be refused).", flush=True)
