@@ -555,6 +555,45 @@ class Settings(unittest.TestCase):
         self.assertEqual(m["settings"]["draft"], "none")
         self.assertIs(m["settings"]["images"], False)
 
+    def test_ds41_strata_expert_tiers_read_and_written(self):
+        """strata-dsv41's expert tiers: --vram-experts (the share of its expert-slot budget, 0..1) and
+        --ssd-cache (the GB of RAM it keeps SSD-read experts in) read back through settings_of (None where
+        the flag is absent - the engine chooses) and written by apply only where they change; --mmap-experts
+        likewise, and only where the page sends it (an empty save touches none of the three)."""
+        cfg = M.read(self.ds41_strata_cfg())
+        self.assertIsNone(M.settings_of(cfg)["vram_experts"])   # (absent: the engine chooses)
+        self.assertIsNone(M.settings_of(cfg)["ssd_cache"])
+        tiered = dict(cfg, args=M.set_flag(M.set_flag(cfg["args"], "--ssd-cache", "48"),
+                                           "--vram-experts", "0.25"))
+        self.assertEqual(M.settings_of(tiered)["ssd_cache"], 48)
+        self.assertEqual(M.settings_of(tiered)["vram_experts"], 0.25)
+        self.assertEqual(M.apply(tiered, M.settings_of(tiered)), tiered)
+        # (the SSD cache: written where it changes, dropped on None, bounded by the RAM there is)
+        self.assertEqual(M.flag(M.apply(tiered, {"ssd_cache": 12})["args"], "--ssd-cache"), "12")
+        self.assertNotIn("--ssd-cache", M.apply(tiered, {"ssd_cache": None})["args"])
+        with self.assertRaises(ValueError):
+            M.apply(tiered, {"ssd_cache": 999})
+        # (the resident share: 0..1, dropped on None)
+        self.assertEqual(M.flag(M.apply(tiered, {"vram_experts": 0.5})["args"], "--vram-experts"), "0.5")
+        self.assertNotIn("--vram-experts", M.apply(tiered, {"vram_experts": None})["args"])
+        with self.assertRaises(ValueError):
+            M.apply(tiered, {"vram_experts": 1.5})
+        # (--mmap-experts: on writes it, auto drops it, anything else is refused)
+        self.assertEqual(M.flag(M.apply(cfg, {"mmap": "on"})["args"], "--mmap-experts"), "on")
+        self.assertNotIn("--mmap-experts", M.apply(tiered, {"mmap": "auto"})["args"])
+        with self.assertRaises(ValueError) as cm:
+            M.apply(cfg, {"mmap": "bogus"})
+        self.assertEqual(str(cm.exception), "Experts VRAM does not hold: auto, on or off")
+        mmap_on = dict(cfg, args=M.set_flag(cfg["args"], "--mmap-experts", "on"))
+        self.assertEqual(M.settings_of(mmap_on)["mmap"], "on")
+        self.assertEqual(M.apply(mmap_on, M.settings_of(mmap_on)), mmap_on)
+        # (a save that changes nothing changes nothing: no flag dropped, none injected)
+        self.assertEqual(M.apply(tiered, {}), tiered)
+        self.assertEqual(M.apply(mmap_on, {}), mmap_on)
+        self.assertEqual(M.apply(cfg, {}), cfg)
+        for f in ("--vram-experts", "--ssd-cache", "--mmap-experts"):
+            self.assertNotIn(f, M.apply(cfg, {})["args"])
+
     def test_ik2_images_on_and_off(self):
         """The setup's "vision" entry (maya-vision and the mmproj, no text model): Images off keeps it as "vision_off",
         on puts it back; the engine's arguments are the same either way (the plan holds no room for pictures)."""

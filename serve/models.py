@@ -860,6 +860,13 @@ def settings_of(cfg: dict) -> dict:
                    # (fast prompt reading: the long prompt's skip as a per-layer cone, DS4_YOCO_CONE=1 in the engine's
                    #  environment - serve/server.py's child_env; off by default, answers can shift slightly)
                    fast_prefill=cfg.get("fast_prefill") is True)
+        if strata:
+            # (the Strata engine's expert tiers: --vram-experts, the share of its expert-slot budget it fills
+            #  (0..1; absent, its stored 1 with the Metal memory cap over it); --ssd-cache, the GB of RAM it
+            #  keeps SSD-read experts in (absent, it sizes the store itself; 0, no store); None where the
+            #  flag is absent - the engine chooses)
+            out.update(vram_experts=_float(flag(args, "--vram-experts")),
+                       ssd_cache=_float(flag(args, "--ssd-cache")))
         if out["mmap"] not in ("auto", "on", "off"):
             out["mmap"] = "auto"
         return out
@@ -972,6 +979,8 @@ def apply(cfg: dict, settings: dict) -> dict:
         if not_yet:
             raise ValueError(LING_NOT_YET[not_yet[0]])
         known += tuple(LING_NOT_YET)
+    if ds4 and _ds41_strata(cfg):                      # (strata-dsv41's own expert tiers, below)
+        known += ("vram_experts", "ssd_cache")
     unknown = sorted(set(settings) - set(known))
     if unknown:
         raise ValueError(f"not a setting of this model: {', '.join(unknown)}")
@@ -1266,12 +1275,13 @@ def apply(cfg: dict, settings: dict) -> dict:
         ch = _num(s, "prefill_chunk", 16, 65536, "Prompt chunk")
         args = set_flag(args, "--chunk", ch) if ch is not None else drop_flag(args, "--chunk")
     elif ds4 and _ds41_strata(cfg):
-        # (strata-dsv41: only its own flags are written - --max-context above, --parallel where it changes, and its
+        # (strata-dsv41: only its own flags are written - --max-context above, --parallel where it changes, its
         #  --dspark/--vision mode switches where they change: dspark writes --dspark auto (use the pack's drafter),
         #  none writes --dspark none; images writes --vision on/off - choices() already gated both on the pack holding
-        #  the drafter/tower.  maya-ds4's --tp, --mmap-experts, --reserve-mib, --prefill-chunk, --cpu-threads,
-        #  --suffix-draft and --dspark-conf are never written: this engine would refuse them, so a save from the
-        #  Models page leaves the rest of its command untouched, as with strata-inkling above)
+        #  the drafter/tower; and, where the page sends them, its expert tiers --vram-experts/--ssd-cache/
+        #  --mmap-experts (None: the engine chooses).  maya-ds4-only keys (--tp, --suffix-draft, --dspark-conf, ...)
+        #  stay unwritten: this engine would refuse them, so a save from the Models page leaves the rest of its
+        #  command untouched, as with strata-inkling above)
         par = _num(s, "parallel", 1, 8, "Answers at once", none_ok=False)
         args = set_flag(args, "--parallel", par) if par > 1 or "--parallel" in args else args
         if s.get("draft") not in can["draft"]:
@@ -1283,6 +1293,21 @@ def apply(cfg: dict, settings: dict) -> dict:
             raise ValueError("Images: this pack has no vision tower")
         if bool(s.get("images")) != _ds41_strata_images(cfg):
             args = set_flag(args, "--vision", "on" if s.get("images") else "off")
+        # (the expert tiers, only where the page sends them: None drops the flag - the engine chooses; a value
+        #  writes only where it changes, so a save that changes nothing changes nothing)
+        if "vram_experts" in settings:
+            v = _dec(settings, "vram_experts", 0, 1, "Experts kept resident")
+            args = drop_flag(args, "--vram-experts") if v is None else \
+                set_flag(args, "--vram-experts", f"{v:g}") if _float(flag(args, "--vram-experts")) != v else args
+        if "ssd_cache" in settings:
+            v = _dec(settings, "ssd_cache", 0, 128, "SSD expert cache")
+            args = drop_flag(args, "--ssd-cache") if v is None else \
+                set_flag(args, "--ssd-cache", f"{v:g}") if _float(flag(args, "--ssd-cache")) != v else args
+        if "mmap" in settings:
+            if settings["mmap"] not in ("auto", "on", "off"):
+                raise ValueError("Experts VRAM does not hold: auto, on or off")
+            args = drop_flag(args, "--mmap-experts") if settings["mmap"] == "auto" else \
+                set_flag(args, "--mmap-experts", settings["mmap"])
     elif ds4:
         # (maya-ds4 --parallel: n conversations at once - each its own context's caches in VRAM; written where it changes)
         par = _num(s, "parallel", 1, 8, "Answers at once", none_ok=False)

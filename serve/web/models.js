@@ -199,8 +199,8 @@ function closeEditor() {
 }
 
 // the draft as the server takes it: "" -> the default (null), a number typed -> a number
-const NUMS = ["context", "parallel", "reserve_mib", "expert_cache", "prefill", "kv_resident", "tp", "prefill_chunk", "cpu_threads"];
-const DECS = ["reserve_gb", "cache_gb", "dspark_conf"];   // (a decimal: 0.7, 1.5)
+const NUMS = ["context", "parallel", "reserve_mib", "expert_cache", "prefill", "kv_resident", "tp", "prefill_chunk", "cpu_threads", "ssd_cache"];
+const DECS = ["reserve_gb", "cache_gb", "dspark_conf", "vram_experts"];   // (a decimal: 0.7, 1.5)
 // a number field that is not a number (tp also takes "auto", Hy4-Flash's default: the server writes no flag for it)
 function badField(k, v) {
   if (k === "tp" && v === "auto") return false;
@@ -383,6 +383,7 @@ function fieldsOf(m, d) {
   if (m.family === "ik2") return ik2Fields(m, d, ch);
   if (m.family === "ling") return lingFields(m, d, s, ch, gpus);
   if (m.family === "qwen4moe") return qwen4moeFields(m, d, s, ch, gpus);
+  if (m.family === "deepseek" && String((m.command || {}).exe || "").startsWith("strata-dsv41")) return ds41Fields(m, d, s, ch, images);
   if (glm) {
     const ec = AutoOr({label: "Expert cache", k: "expert_cache", d, dflt: 1200, unit: "experts", subLabel: "Experts in the first GPU's pool"});
     const pf = AutoOr({label: "Prompt chunk", k: "prefill", d, dflt: 8192, unit: "tokens", subLabel: "Tokens a prompt is read in at a time"});
@@ -571,6 +572,39 @@ function qwenFields(m, d, s, ch, gpus) {
 // Inkling-2-Mini's (maya-ik2: it stops at a flag it does not know, so only its own are offered).
 // Its cache's VRAM a context token: the 8 visits of the layers without a window, by its format (m.ik2_kv_bytes, the
 // setup's figures); m.ik2_fit: whether each context keeps every expert in VRAM on its card; drafting auto / DSpark / off
+// DeepSeek-V4.1-Flash on the Strata engine (strata-dsv41: it stops at a flag it does not know, so only its own are
+// offered - the server's ds41 branch of apply()).  Its memory is this Mac's one pool: the resident experts, the
+// RAM store of SSD-read experts and the experts left in their files are three shares of it, sized here.
+function ds41Fields(m, d, s, ch, images) {
+  const dspark = m.choices.draft.includes("dspark");
+  return [
+    {label: "Model", rows: [
+      contextRow(m, d, ch, {}),
+      html`<${Row} label="Answers at once" flag="--parallel" changed=${ch("parallel")}
+        hint="Up to 8. Each extra conversation keeps its own context's caches, which the experts give up.">
+        <${Stepper} label="Answers at once" value=${d.parallel} min=${1} max=${8} on=${(v) => setDraft({parallel: v})}/><//>`,
+      html`<${Row} label="Drafting" flag="--dspark" changed=${ch("draft")}
+        hint=${dspark ? "DSpark drafts a few tokens at a time for the model to check: the same answer."
+          : "This pack has no DSpark drafter."}>
+        <${Seg} label="Drafting" value=${d.draft} options=${[...(dspark ? [{id: "dspark", label: "DSpark"}] : []), {id: "none", label: "Off"}]}
+          onChange=${(v) => setDraft({draft: v})}/><//>`,
+      images]},
+    {label: "Memory", rows: [
+      html`<${Row} label="Experts kept resident" flag="--vram-experts" changed=${ch("vram_experts")}
+        hint="The share of the engine's expert budget (the memory left after its reserve) it fills with resident experts: the rest are read as they are picked. Empty: the engine's own - its full budget, capped by what this Mac can give it."
+        warn=${d.vram_experts != null && d.vram_experts !== "" && !(Number(d.vram_experts) >= 0 && Number(d.vram_experts) <= 1) ? "A share from 0 to 1, or empty." : null}>
+        <${Num} label="Experts kept resident" value=${d.vram_experts} ph="auto" unit="share" on=${(v) => setDraft({vram_experts: v})}/><//>`,
+      html`<${Row} label="SSD expert cache" flag="--ssd-cache" changed=${ch("ssd_cache")}
+        hint="RAM kept for experts read from the SSD, so a picked expert is not read from the disk twice. 0: no store. Empty: the engine sizes it - the RAM free, less 12 GB."
+        warn=${whole(d.ssd_cache) ? null : "A whole number of GB, or empty."}>
+        <${Num} label="SSD expert cache" value=${d.ssd_cache} ph="auto" unit="GB" on=${(v) => setDraft({ssd_cache: v})}/><//>`,
+      html`<${Row} label="Experts memory does not hold" flag="--mmap-experts" changed=${ch("mmap")}
+        hint="Auto copies the experts into RAM at load only if they all fit, else reads them from the SSD in place. From the files: always read in place. In RAM: copied in at load, the most-picked first.">
+        <${Seg} label="Experts memory does not hold" value=${d.mmap} options=${[{id: "auto", label: "Auto"}, {id: "on", label: "From the files"}, {id: "off", label: "In RAM"}]}
+          onChange=${(v) => setDraft({mmap: v})}/><//>`]},
+  ];
+}
+
 function ik2Fields(m, d, ch) {
   const kvb = (m.ik2_kv_bytes || {})[d.kv] || 16384;
   const fit = ((m.ik2_fit || {})[d.kv] || {})[String(d.context)];
