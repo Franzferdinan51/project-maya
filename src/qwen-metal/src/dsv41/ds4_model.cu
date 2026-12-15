@@ -2508,14 +2508,14 @@ struct Model::Impl {
 
         // layers: roles and the sources they read
 #if defined(STRATA_METAL)
-        // On a Mac the drafter is off unless it is asked for outright: it gave the same answers and no speed-up there, and the head of its
-        // quantised Markov bias has no Metal kernel (the engine stopped with "kernel launch with no Metal dispatch" on the setup test).
+        // On a Mac the drafter is off unless it is asked for outright: it gave the same answers and no speed-up there (auto, below).
+        // Explicit --dspark on loads it as asked; the Q8 Markov bias has a Metal dispatch (ds4_markov_add_q8).
         if (o.dspark && g.n_mtp > 0) {
             if (o.dspark_auto) {
                 o.dspark = false;
                 std::fprintf(stderr, "ds4: the DSpark drafter is not supported on a Mac yet, so it is not loaded\n");
             } else {   // --dspark on / off: loaded as asked
-                std::fprintf(stderr, "ds4: WARNING: the DSpark drafter is not supported on a Mac yet; --dspark on will probably stop at the Markov bias step (kernel launch with no Metal dispatch)\n");
+                std::fprintf(stderr, "ds4: WARNING: --dspark on loads the DSpark drafter on Metal as asked (experimental; --dspark auto stays off)\n");
             }
         }
 #endif

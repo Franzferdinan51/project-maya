@@ -2593,6 +2593,14 @@ struct Ds4MarkovJob {
     int V, R;
 };
 
+struct Ds4MarkovQ8Job {
+    device float* logits;       // [V]: += the bias
+    device const ushort* E;     // [vocab][R] BF16
+    device const uchar* Hq;     // [vocab][R/32] Q8_0 blocks (F16 d + 32 int8)
+    device const int* tok;      // the previous token (one int)
+    int V, R;
+};
+
 struct Ds4ConfJob {
     device const float* x;      // [T][dim]
     device const ushort* E;     // [vocab][R] BF16
@@ -2618,6 +2626,34 @@ kernel void ds4_markov_add(constant Ds4MarkovJob& j [[buffer(0)]], uint tg [[thr
     float a = 0.0f;
     for (int c = int(lane) * 8; c < j.R; c += 256) {
         for (int i = 0; i < 8; ++i) a += float(as_type<half>(hr[c + i])) * er[c + i];
+    }
+    a = ds4_warp_sum(a);
+    if (lane == 0u) j.logits[v] += a;
+}
+
+// a warp a vocabulary row: logits[v] += E[*tok] . dequant(Hq[v]) (Q8_0 blocks); the CUDA kernel's lane order and
+// its 8-term inner sum (scale applied after the sum) are kept for bit parity, with safe (non-fast) math
+kernel void ds4_markov_add_q8(constant Ds4MarkovQ8Job& j [[buffer(0)]], uint tg [[threadgroup_position_in_grid]],
+                              uint tid [[thread_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {
+    threadgroup float er[1024];   // (R <= 1024: the host wrapper refuses more)
+    const device ushort* erow = j.E + (size_t) (*j.tok) * (size_t) j.R;
+    for (int i = int(tid); i < j.R; i += 256) er[i] = ds4_bf16f(erow[i]);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const int v = int(tg) * 8 + int(tid >> 5);
+    if (v >= j.V) return;
+    const device uchar* hr = j.Hq + (size_t) v * (size_t) (j.R / 32) * 34;
+    float a = 0.0f;
+    for (int c = int(lane) * 8; c < j.R; c += 256) {
+        const device uchar* blk = hr + (size_t) (c >> 5) * 34;
+        const float d = float(as_type<half>((ushort) (uint(blk[0]) | (uint(blk[1]) << 8u))));
+        const int q0 = c & 31;
+        float t = 0.0f;
+        for (int i = 0; i < 8; ++i) {
+            int code = int(blk[2 + q0 + i]);
+            code = code < 128 ? code : code - 256;
+            t += float(code) * er[c + i];
+        }
+        a += d * t;
     }
     a = ds4_warp_sum(a);
     if (lane == 0u) j.logits[v] += a;

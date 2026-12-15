@@ -1897,6 +1897,36 @@ bool markov_add(const float* logits, const uint16_t* E, const uint16_t* H, const
     return true;
 }
 
+bool markov_add_q8(float* logits, const uint16_t* E, const uint8_t* Hq, const int* tok, int V, int R) {
+    if (logits == nullptr || E == nullptr || Hq == nullptr || tok == nullptr) return false;
+    if (V <= 0 || R <= 0 || R % 32 != 0 || R > 1024) return false;   // (Q8_0 blocks of 32; the kernel's staged E row holds 1024 floats)
+    if (!ensure()) return false;
+    MarkovJob j{};
+    j.logits = logits;
+    j.E = E;
+    j.H = Hq;
+    j.tok = tok;
+    j.V = V;
+    j.R = R;
+    mtl::Buffer bj = g_cx->alloc(sizeof(j));
+    if (!bj.ptr) {
+        std::fprintf(stderr, "dsv41 metal: markov_add_q8 job buffer failed\n");
+        return false;
+    }
+    std::memcpy(bj.ptr, &j, sizeof(j));
+    mtl::Pipeline pl;
+    try { pl = g_cx->pipeline(g_lib, "ds4_markov_add_q8"); } catch (...) { g_cx->free(bj); return false; }
+    mtl::Dispatch d;
+    d.p = &pl;
+    d.args = {mtl::Arg::B(bj)};
+    d.grid[0] = (uint32_t) ((V + 7) / 8);
+    d.grid[1] = d.grid[2] = 1;
+    d.tg[0] = 256; d.tg[1] = d.tg[2] = 1;
+    g_cx->run({d});
+    g_cx->free(bj);
+    return true;
+}
+
 bool confidence(const float* x, const uint16_t* E, const int* tok, const float* w, int T, int dim, int R, float* out) {
     if (x == nullptr || E == nullptr || tok == nullptr || w == nullptr || out == nullptr) return false;
     if (T <= 0 || dim <= 0 || R <= 0) return false;
