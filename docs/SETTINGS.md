@@ -282,6 +282,7 @@ These settings change what the engine chooses (put them in the config with `--en
 | `MAYA_MODEL_MANAGEMENT` | on | the server: llama.cpp's model management endpoints `POST /models/load`, `POST /models/unload` and `GET /models/sse`, for API clients and commands (load the model, free its GPU memory, watch its state). They need the API key when one is set. `0` = off (as `"model_management": false` in the config); off, they answer 404 |
 | `MAYA_IDLE_UNLOAD_S` | 0 (off) | the server: seconds without a request before the engine unloads (freeing GPU memory and pinned RAM; the next request loads it again). Used as the default fallback when `--idle-unload` and the run config's `"idle_unload_s"` are unset, so the setting carries across dashboard model switches (`os.execv`) and newly installed models |
 | `MAYA_WEB_UI` | on | the server: Maya's web page (`/`, `/web/*`, `/fonts/*`). `0` = off (as `"web_ui": false` in the config): an API-only server - those paths answer 404 as any unknown one, while `/v1/*`, `/v1/messages`, Maya's model API and `/health` answer as before; the page's data routes (`/settings`, `/metrics`, `/mcp`, `/api/*`, `/status`) need the API key when one is set, page or no page. A setup again keeps the config's `"web_ui"` |
+| `MAYA_NO_OPEN` | off | the launcher (`maya.py`): `1` / `true` / `yes` / `on` (in the environment, the config's `"env"` block, or `"MAYA_NO_OPEN"` in the config) stops the launcher from passing `--open`, so no browser tab is opened when the server becomes ready, while the web dashboard stays served as normal. Environment wins over config |
 | `MAYA_VIDEO_MAX_FRAMES` | 240 | the server (GLM): the most frames a video may give (read at 4 a second, so 240 = a minute); a longer video is refused before it is decoded, with its length in the message. Every frame takes an image's share of the context. Videos need ffmpeg and ffprobe installed |
 
 **The expert profile** (`data/expert-profile-glm.bin`). At start the engine fills VRAM with the experts a profile ranks
@@ -1139,6 +1140,9 @@ layers, then the next GPU's. Four settings help that path when the experts sit i
 | `DS4_CHUNK_PER_GROUP` | 2 | with `DS4_CHUNK_AUTO=1`: chunks a group |
 | `DS4_CHUNK_AUTO_MIN` | 1024 | with `DS4_CHUNK_AUTO=1`: the smallest chunk, in tokens |
 | `DS4_AI_RUN` | on (1) | the indexer's slab rows from this prompt's keys, not the context's (the same answers; VRAM for 128 rows); `0`: the context's rows, as before v1.1.55 |
+| `DS4_IO_IOCP` | off (0) | Windows (`1`, opt-in): run the prompt flow's `IoQueue` over a Windows I/O Completion Port using overlapped unbuffered direct reads (`open_direct_par` / `FILE_FLAG_NO_BUFFERING \| FILE_FLAG_OVERLAPPED`) with a dedicated `mem_loop` worker pool so RAM-store `memcpy` jobs never block NVMe completions |
+| `DS4_IO_QD` | 24 | Windows (`DS4_IO_IOCP=1`): maximum in-flight IOCP read queue depth (clamped to `8..64`) |
+| `DS4_IO_QD_PRE` | `DS4_IO_QD - 8` (16) | Windows (`DS4_IO_IOCP=1`): maximum in-flight IOCP slots usable by low-priority prefetch jobs so demand reads never starve |
 
 ## DeepSeek: a long conversation's next turn (lent experts in RAM, prompt preparation by increment)
 
@@ -1353,12 +1357,15 @@ The `DS4_STORE_*` settings go in a config's `"env"`, or as `MAYA_DS4_STORE_*` in
 | `DS4_STORE_SPLIT` | 1 | `0`: a token waits for all its reads, then computes its experts at once |
 | `DS4_STORE_FLOW` | 1 | `0`: a prompt's chunks read every expert from the files, as without the store |
 | `DS4_STORE_AHEAD` | 0 | `1`: the lookahead's guesses for the next layers are read into the store behind every demand read, a guess still queued once the token is past its layer dropped. Off: with the store the guesses are not read at all (never into the page cache) |
+| `DS4_STORE_PIN` | 0 | `1` (opt-in, single discrete GPU with PCIe lane): GPU-pin and map store chunks for zero-copy PCIe streaming in place; unpinned store experts stay on the CPU lane, and runtime pin/unmap work is deferred to `begin_request()` after stream sync so `watch()` never deadlocks with GPU spin-wait kernels |
+| `DS4_STORE_PIN_GB` | store budget | cap in GB on how much of the store `DS4_STORE_PIN=1` pins |
+| `DS4_PIN_HEADROOM_GB` | 10 | Windows (`DS4_STORE_PIN=1`): live available physical RAM headroom kept unpinned alongside the 75% total-RAM WDDM pin guard |
 | `DS4_STORE_UNBUFFERED` | 0 | Windows: `1` reads with `FILE_FLAG_NO_BUFFERING`, a handle a reading thread; Windows' unbuffered reads of a file the engine also maps take a slow path, so measure it first |
 | `MAYA_DS4_AHEAD_EXL3` | 0 | (the lookahead, not the store) `1`: an EXL3 pack read in place (`--mmap-experts on`) gets the decode's lookahead too - the next layer's guessed experts that the CPU lane will read from the files are read ahead (each its file region) while this layer computes, as a GGUF's are; the same outputs. Off: an EXL3 pack's experts are read when the CPU lane computes them (`DS4_AHEAD_EXL3=1` works too) |
 
 Not taken over from the design this follows, as they measured as losses there: filling the store in the background
-after the model is ready, the GPU reading the store's slots in place over PCIe, and filling it after each prompt with
-the prompt's experts.
+after the model is ready and filling it after each prompt with the prompt's experts (zero-copy GPU pulls from the store
+are opt-in via `DS4_STORE_PIN=1` above).
 
 To measure it against the page cache (one model, the same prompts, both ways): a GGUF set larger than the RAM, e.g. the
 2.25 bpw set, the engine started in a memory cgroup (`systemd-run --user --scope -p MemoryMax=64G ...`) with the page
@@ -2271,6 +2278,7 @@ until it is measured.
 | `MAYA_DS4_COPY_PART_MIN` | `0.80` | `--mmap-experts auto` when not every CPU-lane expert fits: the most-routed part is copied (sized as `--mmap-experts off` sizes it, and the prompt path DMAs it unless `DS4_FLOW_COPY_DMA=0`) when the RAM the process can get holds at least this share of their bytes; above `1`: never a part, all or none as before. A small part cost decode on 32 / 64 GB (#339); on 128 GB beside one R9700 (111 of 117 GB copied) every turn's first token came 7-20 % sooner with the same decode (#1075). Not beside an integrated GPU, nor with `MAYA_DS4_COPY_ALL=0` |
 | `MAYA_DS4_UMA_FREE` | off | `1`: an integrated NVIDIA GPU on Linux places by MemAvailable less `MAYA_DS4_UMA_HEADROOM_GIB` when that is larger than the driver's free memory |
 | `MAYA_DS4_UMA_HEADROOM_GIB` | 6 | with `MAYA_DS4_UMA_FREE=1`: the RAM left to the rest of the system (GiB) |
+| `MAYA_DS4_UMA_CAP` | on | Linux, an AMD APU (Ryzen AI Max): the part of its graphics memory that is shared system RAM is planned within MemAvailable less a headroom (max(8 GiB, 10% of RAM); `MAYA_DS4_UMA_HEADROOM_GIB` sets it); a dedicated BIOS carve-out (amdgpu's `mem_info_vram_total`) is not limited. `0`: the driver's figures, as v1.2.16 |
 
 ## DeepSeek: Engram prompt read-ahead
 

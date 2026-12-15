@@ -164,7 +164,7 @@ from serve.frontend import (CALL_END, CALL_START, MINIMAX_NS, ChatTemplate, Even
                             deepseek_images,
                             effort_kwargs,
                             effort_level, effort_name, literal_tags, mark_literals, media_of, openai_to_messages,
-                            unmark_literals, LiteralMemo, TemplateError)
+                            plain_spans_for_prompt, unmark_literals, LiteralMemo, TemplateError)
 from serve.mcp import McpCancelled, hub_from_config  # noqa: E402
 from serve.responses import (ResponseStore, input_items, input_page, normalize_request,  # noqa: E402
                              new_response, response_collect, response_events)
@@ -200,6 +200,33 @@ def mac_free_bytes() -> int | None:
     return sum(int(c.group(1)) for c in counts) * int(size.group(1))
 
 
+def pid_gone(pid: int) -> bool:
+    """Whether a process has ended (gone, or a zombie that only waits to be reaped: its memory is already freed)."""
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return True
+    except OSError:                                    # (EPERM: someone else's process by that number - alive)
+        return False
+    try:
+        with open(f"/proc/{pid}/stat", encoding="ascii", errors="replace") as f:
+            return f.read().rsplit(")", 1)[1].split()[0] == "Z"
+    except (OSError, IndexError):
+        return False
+
+
+def linux_avail_bytes() -> int | None:
+    """MemAvailable of /proc/meminfo in bytes (Linux; an APU's GPU memory is this RAM), or None."""
+    try:
+        with open("/proc/meminfo", encoding="ascii") as f:
+            for line in f:
+                if line.startswith("MemAvailable:"):
+                    return int(line.split()[1]) * 1024
+    except (OSError, ValueError, IndexError):
+        pass
+    return None
+
+
 def wait_gpu_release(pid: int, timeout: float = 60.0):
     """An engine that has ended still holds its GPU memory for a few seconds - the driver frees tens of GB of VRAM and
     its pinned RAM tier after the process is gone - and an engine started at once finds the cards full (the split
@@ -225,7 +252,26 @@ def wait_gpu_release(pid: int, timeout: float = 60.0):
     while time.time() - t0 < timeout:
         pids = gpu_pids() if gpu_pids else None
         if pids is None:
+            # (AMD, no NVML: no GPU list to ask.  The old engine's process gone first, then on Linux - where a
+            #  unified-memory APU's memory is the PC's RAM - until MemAvailable stops rising: a new engine started
+            #  while 100+ GB were still held planned its experts into memory that was not there (Sun, 15 Dec 2026).
+            #  At least the 5 s of before)
+            while time.time() - t0 < timeout and not pid_gone(pid):
+                time.sleep(0.5)
+            if sys.platform.startswith("linux"):
+                prev = linux_avail_bytes()
+                while prev is not None and time.time() - t0 < timeout:
+                    time.sleep(MAC_FREE_POLL_S)
+                    cur = linux_avail_bytes()
+                    if cur is None or cur - prev < MAC_FREE_SETTLE_BYTES:
+                        break
+                    prev = cur
             time.sleep(max(0.0, 5.0 - (time.time() - t0)))
+            took = time.time() - t0
+            if took >= timeout:
+                print(f"[maya] the old engine's memory was not all back after {timeout:.0f} s; starting anyway", flush=True)
+            elif took > 6:
+                print(f"[maya] the old engine has ended and its memory is back ({took:.0f} s)", flush=True)
             return
         if pid not in pids:
             if time.time() - t0 > 1:
@@ -2916,6 +2962,7 @@ def start_trained_context(svc, cfg: dict) -> threading.Thread | None:
     t.start()
     return t
 trained_context_ds4 = models.trained_context_ds4
+pack_model_name_ds4 = models.pack_model_name_ds4
 
 
 def gpu_list(cfg: dict) -> list[int]:
@@ -3629,6 +3676,7 @@ class Service:
         self.config_path = None                          # the run config (a context change is saved into it)
         self.savings = None                              # serve/savings.py's Ledger: what the API would have charged
         self.model_dir = None                            # the model's folder (free disk on the dashboard)
+        self.pack_model_name = None                      # GGUF general.name recorded in ds4.txt (1017 vs 1214)
         self.model_label = None                          # what runs, as users see it: "MiniMax M3.1 · Maya-XS"
         self.trained_context = None                      # what the model was trained for (its GGUF): the slider's top
         self.lookup = None                               # DeepSeek's prompt lookup (--suffix-draft above 0); the others' INFO says
@@ -3780,12 +3828,28 @@ class Service:
             raise ValueError("logprobs: this model's engine does not report token log-probabilities (the DeepSeek "
                              "engine does - update Maya (./maya.sh --setup) if it is that one)")
 
+    def _is_deepseek_1214(self) -> bool:
+        """Select DeepSeek-V4.1-Flash-1214's span-based tokenization (keeps 1017 models unchanged)."""
+        if not getattr(self.template, "deepseek", False):
+            return False
+        if getattr(self.template, "deepseek_1214", False):
+            return True
+        return any("1214" in str(v or "") for v in (self.model, self.model_label, self.model_dir, self.pack_model_name))
+
     def render_ids(self, messages, tools, kwargs, suffix="") -> list[int]:
         """The template rendered for `messages` and `tools` (+ `suffix`, text the server appends to the prompt) and
         tokenized.  A special token's text inside a message or a tool is encoded as that text; only the literals the
         template (or the suffix) writes are special tokens."""
-        memo = prompt_memo_on()
         turn_mark("render_start")
+        if self._is_deepseek_1214():
+            # DeepSeek-V4.1-Flash-1214: encoding.py returns a _Prompt whose special_spans mark every template control
+            # token, genuine image placeholder, and assistant-only grounding marker (<｜ref｜>, <｜box｜>, <｜point｜>,
+            # <｜polygon｜>).  Everything outside those spans is tokenized as ordinary literal text.
+            prompt = self.template.render(messages, tools=tools, **kwargs)
+            turn_mark("rendered")
+            plain = plain_spans_for_prompt(prompt)
+            return self.tok.encode(str(prompt) + suffix, parse_special=True, plain=plain)
+        memo = prompt_memo_on()
         if memo:
             if getattr(self, "_lit_memo", None) is None:   # (_prompt_memo first: another request's thread reads it once _lit_memo is set)
                 self._prompt_memo = PromptMemo(self.tok, self.literals)
@@ -8952,16 +9016,35 @@ _SPAWNED: list = []
 _STARTING = [True]          # until main() has the server up: a stop signal ends the engine and the server at once
 
 
+_SPAWN_LOCK = threading.Lock()
+_ENDING = [False]           # end_spawned has begun: a program started after it (an engine's auto-restart that was
+                            # already spawning when a SIGTERM came) is ended at once instead of outliving the server
+
+
 def track_spawned(proc) -> None:
     """Register a program the server started (engine.stop / close still end it the usual way)."""
-    _SPAWNED[:] = [p for p in _SPAWNED if p.poll() is None]
-    _SPAWNED.append(proc)
+    with _SPAWN_LOCK:
+        late = _ENDING[0]
+        if not late:
+            _SPAWNED[:] = [p for p in _SPAWNED if p.poll() is None]
+            _SPAWNED.append(proc)
+    if late:
+        with contextlib.suppress(OSError):
+            proc.terminate()
+        with contextlib.suppress(Exception):
+            proc.wait(timeout=10)
+        if proc.poll() is None:
+            with contextlib.suppress(OSError):
+                proc.kill()
 
 
 def end_spawned(grace: float = 5.0) -> None:
     """End every program this server started that still runs, with what it started in turn: asked first (SIGTERM),
-    killed after `grace` seconds; on Windows the whole tree (taskkill /T) at once."""
-    procs = [p for p in _SPAWNED if p.poll() is None]
+    killed after `grace` seconds; on Windows the whole tree (taskkill /T) at once.  From here on a program the server
+    still starts (track_spawned) is ended as it is registered."""
+    with _SPAWN_LOCK:
+        _ENDING[0] = True
+        procs = [p for p in _SPAWNED if p.poll() is None]
     if not procs:
         return
     if os.name == "nt":
@@ -9488,6 +9571,7 @@ def main() -> int:
         start_trained_context(svc, cfg)                 #  the slider's top was the fallback before; nothing else moves)
     elif "--pack" in args[:-1]:                         # DeepSeek's pack (its ds4.txt), MiniMax's (mm3.txt); its folder
         svc.trained_context = trained_context_ds4(args[args.index("--pack") + 1])
+        svc.pack_model_name = pack_model_name_ds4(args[args.index("--pack") + 1])
         svc.model_dir = Path(args[args.index("--pack") + 1]).resolve().parent
         # (DeepSeek's engine drafts unless --dspark off / none - "none" does not even load the blocks - when the pack
         #  has them; MiniMax's says so itself, INFO dspark=)
