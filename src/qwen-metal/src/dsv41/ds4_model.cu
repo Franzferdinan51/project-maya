@@ -44,6 +44,9 @@ extern "C" void ds4_busy_end();
 #include <sys/sysctl.h>
 #include <mach/mach.h>
 #endif
+#if !defined(_WIN32)
+#include <dirent.h>
+#endif
 #include <algorithm>
 #include <array>
 #include <condition_variable>
@@ -332,6 +335,186 @@ struct Pack {
         return m.first;
     }
 
+
+    // The DSpark drafter shipped as a sidecar, not packed into tensors.txt (the Maya-XS layout: a dspark
+    // folder beside the model's, holding dspark[-name].json and the same-stem .bin): attach it as an
+    // in-memory overlay of the manifest, with exactly the mapping tools/ds4/pack_gguf.py writes into a
+    // pack - the drafter's file appended to the file table (its path relative to model_dir) and its
+    // tensors added, wo_a one entry a group.  The shipped files are only read.  Prints what it did when
+    // a sidecar is present; a sidecar that does not scan attaches nothing and says why.
+    int dspark_overlay() {
+        std::string json_path, bin_rel;
+        {   // in the pack dir first (a pack-native dspark.json), then the dspark folder beside the model's
+            std::string rel;
+            if (dir.rfind(model_dir, 0) == 0 && dir.size() > model_dir.size() && dir[model_dir.size()] == '/')
+                rel = dir.substr(model_dir.size() + 1);
+            if (FILE* probe = std::fopen((dir + "/dspark.json").c_str(), "r")) {
+                std::fclose(probe);
+                json_path = dir + "/dspark.json";
+                bin_rel = rel.empty() ? std::string("dspark.bin") : rel + "/dspark.bin";
+            }
+        }
+        if (json_path.empty()) {
+#if !defined(_WIN32)
+            const std::string sdir = model_dir + "/../dspark";
+            std::vector<std::string> names;
+            if (DIR* d = ::opendir(sdir.c_str())) {
+                while (const dirent* e = ::readdir(d)) {
+                    const std::string n = e->d_name;
+                    if (n.rfind("dspark", 0) == 0 && n.size() > 5 && n.compare(n.size() - 5, 5, ".json") == 0)
+                        names.push_back(n);
+                }
+                ::closedir(d);
+            }
+            std::sort(names.begin(), names.end());
+            for (const std::string& n : names) {
+                const std::string bin = n.substr(0, n.size() - 5) + ".bin";
+                if (FILE* probe = std::fopen((sdir + "/" + bin).c_str(), "r")) {
+                    std::fclose(probe);
+                    json_path = sdir + "/" + n;
+                    bin_rel = "../dspark/" + bin;
+                    break;
+                }
+            }
+#endif
+        }
+        if (json_path.empty()) return 0;
+        std::string js;
+        {
+            std::ifstream in(json_path, std::ios::binary);
+            if (!in) {
+                std::fprintf(stderr, "ds4: DSpark sidecar %s: cannot read\n", json_path.c_str());
+                return 0;
+            }
+            std::stringstream ss;
+            ss << in.rdbuf();
+            js = ss.str();
+        }
+        // the manifest's one shape: {"tensors": [[name, dtype, off, bytes, [dims...]], ...]} - scanned, not
+        // parsed as general JSON (drafter_pack.py writes it; pack_gguf.py reads the same entries)
+        struct Ent {
+            std::string name, dtype;
+            uint64_t off = 0, bytes = 0;
+            std::vector<int64_t> shape;
+        };
+        std::vector<Ent> ents;
+        bool ok = true;
+        {
+            const char* p = js.c_str();
+            const char* const e = p + js.size();
+            auto ws = [&]() {
+                while (p < e && (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r' || *p == ',')) ++p;
+            };
+            auto jstr = [&](std::string& out) {
+                ws();
+                if (p >= e || *p != '"') {
+                    ok = false;
+                    return;
+                }
+                ++p;
+                out.clear();
+                while (p < e && *p != '"') {
+                    if (*p == '\\' && p + 1 < e) ++p;
+                    out.push_back(*p++);
+                }
+                if (p < e) ++p;
+                else ok = false;
+            };
+            auto unum = [&](uint64_t& out) {
+                ws();
+                if (p >= e || *p < '0' || *p > '9') {
+                    ok = false;
+                    return;
+                }
+                out = 0;
+                while (p < e && *p >= '0' && *p <= '9') out = out * 10 + (uint64_t) (*p++ - '0');
+            };
+            const size_t at = js.find("\"tensors\"");
+            if (at == std::string::npos) ok = false;
+            else {
+                p = js.c_str() + at + 9;
+                while (p < e && *p != '[') ++p;
+                if (p < e) ++p;
+                while (ok) {
+                    ws();
+                    if (p >= e) {
+                        ok = false;
+                        break;
+                    }
+                    if (*p == ']') break;   // the array's end
+                    if (*p != '[') {
+                        ok = false;
+                        break;
+                    }
+                    ++p;
+                    Ent en;
+                    jstr(en.name);
+                    jstr(en.dtype);
+                    unum(en.off);
+                    unum(en.bytes);
+                    ws();
+                    if (p < e && *p == '[') {
+                        ++p;
+                        while (ok) {
+                            ws();
+                            if (p < e && *p == ']') {
+                                ++p;
+                                break;
+                            }
+                            uint64_t d = 0;
+                            unum(d);
+                            en.shape.push_back((int64_t) d);
+                        }
+                    } else ok = false;
+                    ws();
+                    if (p < e && *p == ']') ++p;
+                    else ok = false;
+                    if (ok) ents.push_back(std::move(en));
+                }
+            }
+        }
+        if (!ok || ents.empty()) {
+            std::fprintf(stderr,
+                         "ds4: DSpark sidecar %s: manifest did not scan (%zu entries read) - drafter not attached\n",
+                         json_path.c_str(), ents.size());
+            return 0;
+        }
+        const int fi = (int) files.size();
+        files.push_back(bin_rel);
+        const int groups = (int) num("o_groups", 8);
+        int added = 0;
+        for (const Ent& en : ents) {
+            if (en.name.size() > 17 && en.name.compare(en.name.size() - 17, 17, ".attn.wo_a.weight") == 0) {
+                // one entry a group, as the trunk's (pack_gguf.py): the [o_groups * o_lora][in] rows split
+                if (groups <= 0 || en.shape.size() != 2 || en.bytes % (uint64_t) groups != 0 ||
+                    en.shape[0] % groups != 0)
+                    continue;
+                const uint64_t part = en.bytes / (uint64_t) groups;
+                const std::string base = en.name.substr(0, en.name.size() - 7) + ".slice.";
+                for (int i = 0; i < groups; ++i) {
+                    Tensor x;
+                    x.dtype = en.dtype;
+                    x.file = fi;
+                    x.off = en.off + (uint64_t) i * part;
+                    x.bytes = part;
+                    x.shape = {en.shape[0] / groups, en.shape[1]};
+                    if (t.emplace(base + std::to_string(i) + ".weight", std::move(x)).second) ++added;
+                }
+                continue;
+            }
+            Tensor x;
+            x.dtype = en.dtype;
+            x.file = fi;
+            x.off = en.off;
+            x.bytes = en.bytes;
+            x.shape = en.shape;
+            if (t.emplace(en.name, std::move(x)).second) ++added;
+        }
+        std::fprintf(stderr, "ds4: DSpark sidecar %s attached as file %d (%s): %d tensors\n", json_path.c_str(), fi,
+                     bin_rel.c_str(), added);
+        return added;
+    }
+
     bool load(const std::string& d, std::string& err) {
         dir = d;
         {
@@ -383,6 +566,7 @@ struct Pack {
             t.emplace(name, std::move(x));
         }
         std::fclose(f);
+        dspark_overlay();
         for (const std::string& fn : files) {
             const std::string p = model_dir + "/" + fn;
             const os::fd_t fd = os::open_ro(p);
