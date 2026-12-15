@@ -514,10 +514,44 @@ kernel void ds4_moe_sort_fill(device const int* idx [[buffer(0)]], constant uint
     }
 }
 
-// ds4_kernels.cu:1690  engram_dequant_tok_kernel - one hash-table row a threadgroup: IQ4_NL blocks to F32.
-// fmt 2 (this model's Engram): an 18-byte block is fp16 d then 16 packed nibbles; the low nibble of q[j] is value j and the
+// ds4_kernels.cu:1690  engram_dequant_tok_kernel - one hash-table row a threadgroup, its blocks to F32.
+// fmt 2: an 18-byte block is fp16 d then 16 packed nibbles; the low nibble of q[j] is value j and the
 // high nibble value j + 16, each an index into ggml-common.h's kvalues_iq4nl (ds4_kernels.cu:1280).
+// fmt 1 (Q6_K) / fmt 3 (Q5_K): 210/176-byte superblocks of 256 at the row's start (ds4_q6k_value / ds4_q5k_value above).
 constant int ds4_kIq4nl[16] = {-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113};
+
+// one value of a ggml Q6_K superblock (256 values, 210 bytes: ql[128] low 4 bits, qh[64] high 2, int8 scales[16], f16 d) -
+// ds4_q6k.cuh's q6k_value, and ds4_dq_q6k's arithmetic below: d * scale * (q - 32), the two products in that order in F32.
+static inline float ds4_q6k_value(const device uchar* b, uint i) {
+    const uint h = i >> 7, w = i & 127u, quarter = w >> 5, l = w & 31u;
+    const device uchar* ql = b + 64u * h;
+    const uint lo = uint((quarter & 1u) ? ql[l + 32u] : ql[l]);
+    const int q = int(((quarter & 2u) ? lo >> 4 : lo & 15u) | (((uint(b[128u + 32u * h + l]) >> (2u * quarter)) & 3u) << 4)) - 32;
+    const float d = float(as_type<half>(ushort(b[208]) | (ushort(b[209]) << 8)));
+    return d * float((const device char*) (b + 192u + 8u * h)[(l >> 4) + 2u * quarter]) * float(q);
+}
+
+// one value of a ggml Q5_K superblock (256 values, 176 bytes: d, dmin f16, scales[12] 6-bit scale/min pairs, qh[32] the
+// 5th bits, qs[128] low 4) - ds4_q6k.cuh's q5k_value: d1 = d * scale and m1 = dmin * min of its 32-value sub-block,
+// then d1 * q - m1 (ds4_dq_q5k's decode below).
+static inline float ds4_q5k_value(const device uchar* b, uint i) {
+    const uint ib = i >> 5, l = i & 31u;
+    const device uchar* sc = b + 4;
+    int s, m;
+    if (ib < 4u) {
+        s = int(sc[ib]) & 63;
+        m = int(sc[ib + 4u]) & 63;
+    } else {
+        s = (int(sc[ib + 4u]) & 15) | ((int(sc[ib - 4u]) >> 6) << 4);
+        m = (int(sc[ib + 4u]) >> 4) | ((int(sc[ib]) >> 6) << 4);
+    }
+    const float d = float(as_type<half>(ushort(b[0]) | (ushort(b[1]) << 8)));
+    const float dmin = float(as_type<half>(ushort(b[2]) | (ushort(b[3]) << 8)));
+    const float d1 = d * float(s), m1 = dmin * float(m);
+    const uint ql = uint(b[48u + 32u * (ib >> 1) + l]);
+    const int q = int((ib & 1u) ? ql >> 4 : ql & 15u) | ((int(b[16u + l] >> ib) & 1) << 4);
+    return d1 * float(q) - m1;
+}
 
 kernel void ds4_engram_dequant(device const uchar* src [[buffer(0)]], constant ulong& per [[buffer(1)]],
                                constant uint& cols [[buffer(2)]], constant uint& hd [[buffer(3)]],
@@ -535,7 +569,21 @@ kernel void ds4_engram_dequant(device const uchar* src [[buffer(0)]], constant u
         }
         return;
     }
-    // fmt 1 (Q6_K) and fmt 0 (E4M3 x scale) are not ported: write NaN, so a wrong path shows as NaN in the output rather than
+    if (fmt == 1) {   // Q6_K: 210-byte superblocks of 256 values at the row's start (eg_block_row_bytes(1, hd))
+        for (uint e = tid; e < hd; e += 256u) {
+            const device uchar* b = rows + (size_t) (e / 256u) * 210u;
+            out[(size_t) r * hd + e] = ds4_q6k_value(b, e & 255u);
+        }
+        return;
+    }
+    if (fmt == 3) {   // Q5_K: 176-byte superblocks of 256 values at the row's start (eg_block_row_bytes(3, hd))
+        for (uint e = tid; e < hd; e += 256u) {
+            const device uchar* b = rows + (size_t) (e / 256u) * 176u;
+            out[(size_t) r * hd + e] = ds4_q5k_value(b, e & 255u);
+        }
+        return;
+    }
+    // fmt 0 (E4M3 x scale) is not ported: write NaN, so a wrong path shows as NaN in the output rather than
     // as a silent zero.
     for (uint e = tid; e < hd; e += 256u) out[(size_t) r * hd + e] = NAN;
 }
@@ -1009,8 +1057,9 @@ kernel void ds4_mx_combine(constant Ds4Comb& a [[buffer(0)]], uint2 tgp [[thread
 
 // ---------------------------------------------------------------- ds4_kernels.cu:1286 engram_dequant_kernel / :1311 engram_gate_kernel
 //
-// The Engram tables' row decoder and gate (this model's tables are fmt 2: IQ4_NL, an 18-byte block of 32 values whose
-// nibbles index ds4_kIq4nl above).
+// The Engram tables' row decoder and gate (fmt 2: IQ4_NL, an 18-byte block of 32 values whose nibbles index ds4_kIq4nl
+// above; fmt 1 Q6_K / fmt 3 Q5_K superblocks of 256, ds4_q6k_value / ds4_q5k_value). Rows sit hd bytes apart in the
+// buffer for every fmt (the CUDA kernel's rows + r * hd); only the first eg_block_row_bytes(fmt, hd) bytes are code.
 kernel void ds4_engram_dequant_rows(device const uchar* rows [[buffer(0)]], constant uint& hd [[buffer(1)]],
                                     device float* out [[buffer(2)]], constant int& fmt [[buffer(3)]],
                                     uint r [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
@@ -1025,7 +1074,23 @@ kernel void ds4_engram_dequant_rows(device const uchar* rows [[buffer(0)]], cons
         }
         return;
     }
-    // fmt 1 (Q6_K) and fmt 0 (E4M3 x scale) are not ported: NaN rather than a silent zero (as ds4_engram_dequant does)
+    if (fmt == 1) {   // Q6_K: 210-byte superblocks of 256 values at the row's start (eg_block_row_bytes(1, hd))
+        const device uchar* row = rows + (size_t) r * (size_t) hd;
+        for (uint e = tid; e < hd; e += 256u) {
+            const device uchar* b = row + (size_t) (e / 256u) * 210u;
+            out[(size_t) r * (size_t) hd + e] = ds4_q6k_value(b, e & 255u);
+        }
+        return;
+    }
+    if (fmt == 3) {   // Q5_K: 176-byte superblocks of 256 values at the row's start (eg_block_row_bytes(3, hd))
+        const device uchar* row = rows + (size_t) r * (size_t) hd;
+        for (uint e = tid; e < hd; e += 256u) {
+            const device uchar* b = row + (size_t) (e / 256u) * 176u;
+            out[(size_t) r * (size_t) hd + e] = ds4_q5k_value(b, e & 255u);
+        }
+        return;
+    }
+    // fmt 0 (E4M3 x scale) is not ported: NaN rather than a silent zero (as ds4_engram_dequant does)
     for (uint e = tid; e < hd; e += 256u) out[(size_t) r * (size_t) hd + e] = NAN;
 }
 

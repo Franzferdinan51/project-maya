@@ -478,7 +478,7 @@ bool moe_sort(const int* idx, int T, int k, const int* vs, int n_vs, int* bounds
 }
 
 
-// ds4_kernels.cu:1690 - the Engram row decoder (fmt 2 = IQ4_NL, this model's tables)
+// ds4_kernels.cu:1690 - the Engram row decoder (fmt 1 = Q6_K, 2 = IQ4_NL, 3 = Q5_K; fmt 0 is not ported)
 bool engram_dequant_tok(const uint8_t* src, size_t per, int cols, int T, int hd, float* out, int fmt) {
     if (T <= 0) return true;
     if (!ensure()) return false;
@@ -1460,12 +1460,22 @@ static inline void* cpu_addr(void* p) {
     return h ? h : p;
 }
 
-// ds4_kernels.cu:1286 engram_dequant_kernel - the Engram rows (fmt 2 = IQ4_NL, the tables this model's pack carries; the
-// other formats are left to the CUDA launch, which reports the line)
+// code bytes of one Engram row of hd values in a GGUF block format - ds4_q6k.cuh's eg_block_row_bytes
+// (1 Q6_K: 210 a 256 values, 2 IQ4_NL: 18 a 32, 3 Q5_K: 176 a 256).  The rows themselves sit hd bytes apart in the
+// buffer for every fmt (the CUDA kernel's rows + r * hd, and the row cache copies hd bytes a row), code at the row's
+// start; fmt 0 (E4M3 x per-32 scale, the scales argument) is not ported here.
+static inline size_t eg_block_row_bytes(int fmt, int hd) {
+    return (size_t) (fmt == 1 ? hd / 256 * 210 : fmt == 3 ? hd / 256 * 176 : hd / 32 * 18);
+}
+
+// ds4_kernels.cu:1286 engram_dequant_kernel - the Engram rows (fmt 1 = Q6_K, 2 = IQ4_NL, 3 = Q5_K: eg_block_value's
+// formats, every block's scale inside its code bytes; fmt 0's E4M3 x scale is left to the CUDA launch)
 bool engram_dequant(const uint8_t* rows, const uint8_t* scales, int n, int hd, float* out, int fmt) {
-    (void) scales;   // (fmt 2 keeps every block's scale in its own 18 bytes)
+    (void) scales;   // (fmts 1/2/3 keep every block's scale in its own code bytes; only fmt 0 reads scales)
     if (n <= 0 || hd <= 0) return true;
-    if (fmt != 2 || rows == nullptr || out == nullptr) return false;
+    if ((fmt != 1 && fmt != 2 && fmt != 3) || rows == nullptr || out == nullptr) return false;
+    if ((fmt == 1 || fmt == 3) && hd % 256 != 0) return false;   // (whole superblocks, as the CUDA caller requires)
+    if (eg_block_row_bytes(fmt, hd) > (size_t) hd) return false;
     if (!ensure()) return false;
     void* hr = cpu_addr((void*) rows);
     void* ho = cpu_addr((void*) out);
@@ -1477,8 +1487,9 @@ bool engram_dequant(const uint8_t* rows, const uint8_t* scales, int n, int hd, f
         return g_cx->wrap((void*) base, wrap_len(base, end - base));
     };
     auto off = [&](void* host) { return (size_t) ((uintptr_t) host - (((uintptr_t) host) & ~(uintptr_t) (page - 1))); };
-    // (the kernel strides rows by hd bytes, as the CUDA kernel does, though an IQ4_NL row only fills hd/32*18 of them:
-    // wrapping n * 18/32 * hd left the last rows outside the buffer - garbage scales, measured as inf at row 257 of 288)
+    // (the kernel strides rows by hd bytes, as the CUDA kernel does, though a row's code is only
+    // eg_block_row_bytes(fmt, hd) of them - 210 a 256 for Q6_K, hd/32*18 for IQ4_NL: wrapping n * that left the
+    // last rows outside the buffer - garbage scales, measured as inf at row 257 of 288)
     mtl::Buffer br = wrap(hr, (size_t) n * (size_t) hd);
     mtl::Buffer bo = wrap(ho, (size_t) n * (size_t) hd * 4);
     if (!br.handle || !bo.handle) return false;
