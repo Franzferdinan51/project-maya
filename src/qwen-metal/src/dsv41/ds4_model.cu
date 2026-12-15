@@ -2914,6 +2914,13 @@ struct Model::Impl {
                                  id.c_str(), tw->dtype.c_str());
                     std::exit(2);
                 }
+#if defined(STRATA_METAL)
+                // The Metal decoder reserves selector 3 for Q5_K and does not decode MXFP8 rows.
+                if (fmt == 0 || fmt == 3) {
+                    err = "Engram layer " + id + ": Metal cannot decode " + (fmt == 0 ? "MXFP8" : "split FP8") + " rows";
+                    return false;
+                }
+#endif
                 if (fmt == 1 && pk.eg_hd % 256 != 0) {
                     err = "Engram layer " + id + ": Q6_K rows of " + std::to_string(pk.eg_hd) +
                           " values (not whole superblocks of 256)";

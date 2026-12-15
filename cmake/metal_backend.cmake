@@ -342,8 +342,12 @@ endif()
 # Its serve protocol is the shared one: serve/server.py's StrataEngine drives it from a config
 # (~/maya-models/maya-qwen.json) exactly as it drives the CUDA build of the same generate.cpp.
 option(MAYA_QWEN_METAL "Build the Qwen3.8-Flash-Next Metal engine (maya-metal-qwen)" ON)
+option(MAYA_DS4_METAL "Build the DeepSeek-V4.1-Flash Metal engine (maya-metal-ds4)" OFF)
 set(_maya_qwen_root ${CMAKE_CURRENT_SOURCE_DIR}/src/qwen-metal)
-if(MAYA_QWEN_METAL AND EXISTS ${_maya_qwen_root}/metal-cpp/Metal/Metal.hpp)
+if(MAYA_DS4_METAL AND NOT EXISTS ${_maya_qwen_root}/metal-cpp/Metal/Metal.hpp)
+  message(FATAL_ERROR "MAYA_DS4_METAL requires the vendored metal-cpp headers at ${_maya_qwen_root}/metal-cpp")
+endif()
+if((MAYA_QWEN_METAL OR MAYA_DS4_METAL) AND EXISTS ${_maya_qwen_root}/metal-cpp/Metal/Metal.hpp)
   enable_language(OBJCXX)
   set(_qw_host ${_maya_qwen_root}/src)
   set(_qw_metal ${_maya_qwen_root}/metal)
@@ -408,7 +412,13 @@ if(MAYA_QWEN_METAL AND EXISTS ${_maya_qwen_root}/metal-cpp/Metal/Metal.hpp)
     STRATA_METAL_ENGINE_KERNELS_DEFAULT="${_qw_metal}/src/engine/msl"
     STRATA_METAL_DATA_DEFAULT="${_maya_qwen_root}/data")
   target_link_libraries(qwen_kernels PUBLIC qwen_host qwen_mtl_rt)
+endif()
 
+if(MAYA_DS4_METAL)
+  include(cmake/metal_ds4.cmake)
+endif()
+
+if(MAYA_QWEN_METAL AND TARGET qwen_kernels)
   add_executable(maya-metal-qwen ${_qw_host}/program/generate.cpp)
   target_link_libraries(maya-metal-qwen PRIVATE qwen_kernels qwen_host qwen_kernels)
 

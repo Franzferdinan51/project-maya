@@ -2586,7 +2586,7 @@ void confidence(const float* x, const uint16_t* E, const int* tok, const float* 
 
 void engram_dequant(const uint8_t* rows, const uint8_t* scales, int n, int hd, float* out, cudaStream_t s, int fmt) {
 #if defined(STRATA_METAL)
-    // engram_dequant_kernel on the Metal dispatch (fmt 2, this model's IQ4_NL tables); the launch below is the fallback
+    // Metal decodes the driver's Q6_K and IQ4_NL Engram rows here.
     if (strata::dsv41::metal_host::engram_dequant(rows, scales, n, hd, out, fmt)) return;
 #endif
     strata_ds4_launch(engram_dequant_kernel, n, kThreads, 0, s, rows, scales, hd, out, fmt);

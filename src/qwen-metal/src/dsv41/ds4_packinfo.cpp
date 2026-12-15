@@ -241,17 +241,21 @@ int pack_info(const std::string& dir, std::FILE* out) {
         const long long nl_eg = num("engram_layer_ids", -1);
         std::fprintf(out, "  dspark: block_size %lld, noise_token_id %lld, markov_rank %lld, routed experts %lld of %lld%s\n",
                      num("dspark_block_size", 0), num("dspark_noise_token_id", 0), num("dspark_markov_rank", 0),
-                     num("dspark_n_routed_experts", 0), num("dspark_num_experts_per_tok", 0),
+                     num("dspark_num_experts_per_tok", 0), num("dspark_n_routed_experts", 0),
                      num("dspark_block_size", 0) == 0 ? "  <- DSpark cannot draft (block size 0)" : "");
         std::fprintf(out, "  mtp tensors: %d%s\n", n_mtp, n_mtp == 0 ? "  <- no DSpark drafter in the pack" : "");
         auto it = kv.find("engram_layer_ids");
         std::fprintf(out, "  engram layers: %s%s\n", it == kv.end() ? "(none)" : it->second.c_str(),
                      it == kv.end() ? "  <- the Engram tables are not used" : "");
+        for (const auto& [name, tensor] : t) {
+            if (name.ends_with(".engram.embed.weight"))
+                std::fprintf(out, "  engram table %s: %s\n", name.c_str(), tensor.dtype.c_str());
+        }
     }
     if (no_kernel.empty()) {
-        std::fprintf(out, "  no GPU kernel: none (every tensor is a device type)\n");
+        std::fprintf(out, "  quantization type check: all tensor types recognized\n");
     } else {
-        std::fprintf(out, "  no GPU kernel (%zu): the CPU lane takes them, they cannot go in the VRAM tier\n", no_kernel.size());
+        std::fprintf(out, "  quantization types absent from the device type list (%zu entries)\n", no_kernel.size());
         int shown = 0;
         for (const std::string& s : no_kernel) {
             std::fprintf(out, "    %s\n", s.c_str());
@@ -261,6 +265,7 @@ int pack_info(const std::string& dir, std::FILE* out) {
             }
         }
     }
+    std::fprintf(out, "  metadata only: Metal execution, including Engram dequantization, requires separate validation\n");
     if (missing > 0) {
         std::fprintf(out, "  %d of %zu files missing or short: this pack cannot load (build it again, or point model_dir at "
                           "the weights)\n", missing, need.size());
