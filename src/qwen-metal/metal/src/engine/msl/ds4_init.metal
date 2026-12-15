@@ -527,8 +527,9 @@ static inline float ds4_q6k_value(const device uchar* b, uint i) {
     const device uchar* ql = b + 64u * h;
     const uint lo = uint((quarter & 1u) ? ql[l + 32u] : ql[l]);
     const int q = int(((quarter & 2u) ? lo >> 4 : lo & 15u) | (((uint(b[128u + 32u * h + l]) >> (2u * quarter)) & 3u) << 4)) - 32;
-    const float d = float(as_type<half>(ushort(b[208]) | (ushort(b[209]) << 8)));
-    return d * float((const device char*) (b + 192u + 8u * h)[(l >> 4) + 2u * quarter]) * float(q);
+    const float d = float(as_type<half>(ushort(uint(b[208]) | (uint(b[209]) << 8))));
+    const device char* sc = (const device char*) (b + 192u + 8u * h);
+    return d * float(sc[(l >> 4) + 2u * quarter]) * float(q);
 }
 
 // one value of a ggml Q5_K superblock (256 values, 176 bytes: d, dmin f16, scales[12] 6-bit scale/min pairs, qh[32] the
@@ -545,8 +546,8 @@ static inline float ds4_q5k_value(const device uchar* b, uint i) {
         s = (int(sc[ib + 4u]) & 15) | ((int(sc[ib - 4u]) >> 6) << 4);
         m = (int(sc[ib + 4u]) >> 4) | ((int(sc[ib]) >> 6) << 4);
     }
-    const float d = float(as_type<half>(ushort(b[0]) | (ushort(b[1]) << 8)));
-    const float dmin = float(as_type<half>(ushort(b[2]) | (ushort(b[3]) << 8)));
+    const float d = float(as_type<half>(ushort(uint(b[0]) | (uint(b[1]) << 8))));
+    const float dmin = float(as_type<half>(ushort(uint(b[2]) | (uint(b[3]) << 8))));
     const float d1 = d * float(s), m1 = dmin * float(m);
     const uint ql = uint(b[48u + 32u * (ib >> 1) + l]);
     const int q = int((ib & 1u) ? ql >> 4 : ql & 15u) | ((int(b[16u + l] >> ib) & 1) << 4);
