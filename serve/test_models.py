@@ -594,6 +594,28 @@ class Settings(unittest.TestCase):
         for f in ("--vram-experts", "--ssd-cache", "--mmap-experts"):
             self.assertNotIn(f, M.apply(cfg, {})["args"])
 
+    def test_ds41_metal_text_settings_round_trip(self):
+        self.assertEqual(M.family({"exe": "/b/maya-metal-ds4"}), "deepseek")
+        path = self.ds41_strata_cfg(drafter=True, has_vision=True, exe="/b/maya-metal-ds4",
+                                    model_name="deepseek-v4.1-flash-1214",
+                                    installer={"family": "deepseek", "ds4_quant": "1214-maya-xs"})
+        cfg = M.read(path)
+        cfg["args"] += ["--vram-experts", "0.33", "--ssd-cache", "48"]
+        settings = M.settings_of(cfg)
+        self.assertEqual((settings["gpus"], settings["parallel"]), ([], 1))
+        self.assertEqual((settings["draft"], settings["images"]), ("none", False))
+        self.assertEqual((settings["vram_experts"], settings["ssd_cache"]), (0.33, 48))
+        self.assertEqual((M.choices(cfg)["draft"], M.choices(cfg)["images"]), (["none"], False))
+        self.assertEqual(M.apply(cfg, {}), cfg)
+        self.assertEqual(M.apply(cfg, settings), cfg)
+        changed = M.apply(cfg, {"vram_experts": 0.5, "ssd_cache": 24, "mmap": "on"})
+        self.assertEqual(changed["args"], cfg["args"][:-4] + [
+            "--vram-experts", "0.5", "--ssd-cache", "24", "--mmap-experts", "on",
+        ])
+        for setting in ({"parallel": 2}, {"draft": "dspark"}, {"images": True}):
+            with self.subTest(setting=setting), self.assertRaises(ValueError):
+                M.apply(cfg, setting)
+
     def test_ik2_images_on_and_off(self):
         """The setup's "vision" entry (maya-vision and the mmproj, no text model): Images off keeps it as "vision_off",
         on puts it back; the engine's arguments are the same either way (the plan holds no room for pictures)."""

@@ -383,7 +383,11 @@ function fieldsOf(m, d) {
   if (m.family === "ik2") return ik2Fields(m, d, ch);
   if (m.family === "ling") return lingFields(m, d, s, ch, gpus);
   if (m.family === "qwen4moe") return qwen4moeFields(m, d, s, ch, gpus);
-  if (m.family === "deepseek" && String((m.command || {}).exe || "").startsWith("strata-dsv41")) return ds41Fields(m, d, s, ch, images);
+  const ds41Exe = String(m.command?.exe || "");
+  const ds41Metal = ds41Exe.startsWith("maya-metal-ds4");
+  if (m.family === "deepseek" && (ds41Metal || ds41Exe.startsWith("strata-dsv41"))) {
+    return ds41Fields(m, d, ch, images, ds41Metal);
+  }
   if (glm) {
     const ec = AutoOr({label: "Expert cache", k: "expert_cache", d, dflt: 1200, unit: "experts", subLabel: "Experts in the first GPU's pool"});
     const pf = AutoOr({label: "Prompt chunk", k: "prefill", d, dflt: 8192, unit: "tokens", subLabel: "Tokens a prompt is read in at a time"});
@@ -572,23 +576,21 @@ function qwenFields(m, d, s, ch, gpus) {
 // Inkling-2-Mini's (maya-ik2: it stops at a flag it does not know, so only its own are offered).
 // Its cache's VRAM a context token: the 8 visits of the layers without a window, by its format (m.ik2_kv_bytes, the
 // setup's figures); m.ik2_fit: whether each context keeps every expert in VRAM on its card; drafting auto / DSpark / off
-// DeepSeek-V4.1-Flash on the Strata engine (strata-dsv41: it stops at a flag it does not know, so only its own are
-// offered - the server's ds41 branch of apply()).  Its memory is this Mac's one pool: the resident experts, the
-// RAM store of SSD-read experts and the experts left in their files are three shares of it, sized here.
-function ds41Fields(m, d, s, ch, images) {
+// These DS4 drivers share the expert memory controls. Strata also exposes conversation slots, drafting and images.
+function ds41Fields(m, d, ch, images, metal) {
   const dspark = m.choices.draft.includes("dspark");
   return [
     {label: "Model", rows: [
       contextRow(m, d, ch, {}),
-      html`<${Row} label="Answers at once" flag="--parallel" changed=${ch("parallel")}
+      metal ? null : html`<${Row} label="Answers at once" flag="--parallel" changed=${ch("parallel")}
         hint="Up to 8. Each extra conversation keeps its own context's caches, which the experts give up.">
         <${Stepper} label="Answers at once" value=${d.parallel} min=${1} max=${8} on=${(v) => setDraft({parallel: v})}/><//>`,
-      html`<${Row} label="Drafting" flag="--dspark" changed=${ch("draft")}
+      metal ? null : html`<${Row} label="Drafting" flag="--dspark" changed=${ch("draft")}
         hint=${dspark ? "DSpark drafts a few tokens at a time for the model to check: the same answer."
           : "This pack has no DSpark drafter."}>
         <${Seg} label="Drafting" value=${d.draft} options=${[...(dspark ? [{id: "dspark", label: "DSpark"}] : []), {id: "none", label: "Off"}]}
           onChange=${(v) => setDraft({draft: v})}/><//>`,
-      images]},
+      metal ? null : images].filter(Boolean)},
     {label: "Memory", rows: [
       html`<${Row} label="Experts kept resident" flag="--vram-experts" changed=${ch("vram_experts")}
         hint="The share of the engine's expert budget (the memory left after its reserve) it fills with resident experts: the rest are read as they are picked. Empty: the engine's own - its full budget, capped by what this Mac can give it."
