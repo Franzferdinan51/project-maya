@@ -377,6 +377,7 @@ struct Server {
         const char* finish = "length";
         const auto t0 = std::chrono::steady_clock::now();
         const size_t n = prompt.size();
+        long long drafts_off = 0, drafts_acc = 0;   // MTP / DFlash2 drafts offered and kept (DONE's fields 6 and 7)
 
         // the prefix the snapshot holds, when the new prompt starts with all of it
         size_t reuse = 0;
@@ -603,6 +604,10 @@ struct Server {
                     // shared by both drafters through decode_spec; disabled = decode_spec runs
                     // exactly the pre-backoff rounds
                     SpecBackoff boff(spec.backoff >= 0 ? spec.backoff != 0 : spec_backoff_default());
+                    hk.drafts = [&](int offered, int kept) {
+                        drafts_off += offered;
+                        drafts_acc += std::min(kept, offered);
+                    };
                     if (model.has_dflash() && spec_req != 1) {   // DFlash2 drafts, a verify window checks
                         const int n_max = std::min(15, spec_req >= 2 ? spec_req - 1 : model.dflash_block() - 1);
                         const Drafter df = [&](int32_t tok, int64_t, int n, std::vector<int32_t>& d, std::string& er) {
@@ -675,7 +680,8 @@ struct Server {
             if (mtp_auto && !mtp && model.pool_holds_all()) {
                 mtp = true;
                 mtp_len = std::make_unique<DraftLength>(mtp_draft_cap());
-                std::fprintf(stderr, "maya-metal: every expert has a slot now: MTP drafting is on\n");
+                if (!model.has_dflash())   // (a loaded DFlash2 drafter drafts in MTP's place)
+                    std::fprintf(stderr, "INFO drafting: the MTP block - every expert has a slot now\n");
             }
         }
         std::string pe;   // this machine's expert usage, for the next start (after DONE: nobody waits on it)
@@ -719,6 +725,19 @@ int serve(GlmMetal& model, const std::vector<std::string>& args) {
         std::printf("NOTE MTP drafting is off (the experts stream from the SSD); MAYA_GLM_NO_MTP=1 frees the NextN "
                     "block's memory for the expert pool\n");
     if (s.mtp) s.mtp_len = std::make_unique<DraftLength>(mtp_draft_cap());
+    // the drafting a request gets (spec=1 turns it off for that request), as the other engines' logs say it: --bench's
+    // layout line and setup field read "drafting: <choice> - <why>" (tools/maya_bench.py, DRAFT_LINE)
+    if (model.has_dflash())
+        std::fprintf(stderr, "INFO drafting: the DFlash2 drafter - its file is loaded\n");
+    else if (s.mtp)
+        std::fprintf(stderr, "INFO drafting: the MTP block - %s\n",
+                     md && *md ? "MAYA_GLM_MTP_DECODE=1" : "every expert is resident");
+    else
+        std::fprintf(stderr, "INFO drafting: no drafting - %s\n",
+                     !model.has_mtp() ? "the file has no MTP block"
+                     : no_mtp         ? "MAYA_GLM_NO_MTP or MAYA_GLM_NO_SPEC is set"
+                     : md && *md      ? "MAYA_GLM_MTP_DECODE=0"
+                                      : "the experts stream from the SSD");
     const auto& st = model.stats();
     std::printf("INFO engine=%s context=%lld logit_bias=1 kv_ctx=%lld kv_gb=%.3f vram_gb=%.1f vram_slots=%zu "
                 "mtp=%d dflash=%d\n",

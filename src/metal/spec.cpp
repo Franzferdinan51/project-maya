@@ -153,6 +153,7 @@ bool decode_spec(GlmMetal& model, int32_t y, int n_max, const Drafter& draft,
                              "tokens\n",
                              (double) boff->trip_ewma(), (double) SpecBackoff::kYieldThreshold, cool);
         }
+        if (hooks.drafts) hooks.drafts(T - 1, keep - 1);
         if (done_round)
             done_round(T - 1, keep - 1,
                        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
